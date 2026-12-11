@@ -128,7 +128,7 @@ A repository can carry the hooks itself so that everyone who opens it gets them 
 | Hook | Event | Behavior |
 | --- | --- | --- |
 | `prompt_hook.py` | `UserPromptSubmit` | Surfaces matching wiki entries, as the plugin does. |
-| `repo_hooks/post_git.py` | `PostToolUse` on `Bash` or `PowerShell` | After a command that may have run `git commit`, `git merge`, `git push`, `gh pr create`, or `gh pr merge`, reminds Claude to update the topic's status block. Dry runs and `git -C` into another repository are skipped. It cannot tell whether the command succeeded. |
+| `repo_hooks/post_git.py` | `PostToolUse` on `Bash` or `PowerShell` | After a command that may have run `git commit`, `git merge`, `git push`, `gh pr create`, or `gh pr merge`, reminds Claude to update the topic's status block with the work, not in a separate commit or pull request that only records a merge. Dry runs and `git -C` into another repository are skipped. It cannot tell whether the command succeeded. |
 | `repo_hooks/stop_check.py` | `Stop` | Runs `status.py check` and blocks the stop once when a problem involves a wiki file with uncommitted changes in this checkout. Committed drift, a missing wiki, crashes, and a missing Git stay silent. |
 
 Add the hooks to `.claude/settings.json` in exec form, which runs without a shell and substitutes `${CLAUDE_PROJECT_DIR}` in `args`:

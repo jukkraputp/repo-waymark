@@ -234,8 +234,10 @@ def reminder(hit, root, cfg):
         "topic's `## Current status` block in `%s/` (or create a page from `%s template` and add "
         "one line to the matching `index-*.md`). Keep the evidence: backticked commit SHAs, branch "
         "and PR refs. `Merged: %s` means reachable from `%s`. Then run `%s sync <page>.md`. "
-        "Write `unknown` rather than guess. If the command failed or no feature's status changed, "
-        "ignore this."
+        "Write `unknown` rather than guess. Commit the status edit with the work it describes; "
+        "do not open a pull request or push a commit only to record a merge, but leave `Merged` "
+        "for the topic's next status change (audit `W3` flags a stale `Merged: no`). If the "
+        "command failed or no feature's status changed, ignore this."
         % (hit, label, cfg["wiki_dir"].replace(os.sep, "/"), status, label, cfg["main_ref"], status)
     )
 
