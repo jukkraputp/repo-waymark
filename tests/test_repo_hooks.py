@@ -105,6 +105,7 @@ class PostGitHook(unittest.TestCase):
         self.assertIn("`origin/develop`", text)
         self.assertIn("`.claude/memory/`", text)
         self.assertNotIn("`git push` ran", text)
+        self.assertIn("do not open a pull request or push a commit only to record a merge", text)
 
     def test_wiki_dir_and_tool_path_come_from_the_layout(self):
         shutil.move(os.path.join(self.root, ".claude"), os.path.join(self.root, "notes-tmp"))

@@ -26,6 +26,8 @@ Keep one page per topic and one entry per page in its category index. Update `ME
 
 Use a status block for topics that change over time, such as a feature, trial, or release. Generate the [format](reference/format.md) from the project's configuration, then fill in facts and evidence. For a new topic, add a single ordinary index link to give sync the location to update. Edit the page whenever its status changes, move superseded claims into history, and regenerate its index entry and existing front-matter description with sync. Never hand-edit a generated index line.
 
+Commit a status edit with the work it describes, on the same branch or in the same pull request. Do not open a pull request or push a commit only to record that the work merged: leave `Merged` as it is until the topic's next status change. Audit `W3` warns when a `Merged: no` claim names a ref that already contains every cited commit.
+
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/status.py" template
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/status.py" sync topic.md

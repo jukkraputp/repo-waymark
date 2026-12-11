@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- The `post_git.py` reminder and the workflow skill now say to commit a status edit with the work it describes and not to open a pull request or push a commit only to record a merge; `Merged` waits for the topic's next status change, and audit `W3` flags a stale `Merged: no`.
+
 ## [0.1.8]
 
 - Match conservative plural forms in index queries as a fallback when the original word has no prefix match, counting singular and plural forms of the same keyword once. The prompt hook remains index-based.
