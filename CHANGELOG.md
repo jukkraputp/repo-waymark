@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.9]
 
 - The `post_git.py` reminder and the workflow skill now say to commit a status edit with the work it describes and not to open a pull request or push a commit only to record a merge; `Merged` waits for the topic's next status change, and audit `W3` flags a stale `Merged: no`.
 
