@@ -15,7 +15,6 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    import learn_hook
     import maplib
     import mapsearch
     import wikilib as wl
@@ -121,32 +120,27 @@ def _trim_role(role, limit):
 
 
 def _pointer_lines(root, cfg, prompt, role_chars):
-    """(lines, pages): for each bullet that answers the prompt, best first, the escaped lines to try in
-    order, with the trimmed role and then without; and the pages they came from. A pointer or symbol is
-    never cut.
+    """[(page, lines)] for each bullet that answers the prompt, best first; `lines` are the escaped lines to
+    try in order, with the trimmed role and then without. A pointer or symbol is never cut.
 
-    A pointer that no longer holds is corrected when the code moved to one clear place, and otherwise
-    says so, with the page to fix: a dead pointer costs more than no pointer."""
-    code_root = wl.git_root_for(root)
-    git, resolved = [], {}
-
-    def open_git():
-        if not git:
-            git.append(wl.Git(code_root))
-        return git[0]
+    A pointer that no longer holds is corrected when the code certainly moved, and otherwise says so, with
+    the page to fix: a dead pointer costs more than no pointer."""
+    resolver = maplib.Resolver(wl.git_root_for(root), wl.wiki_dir(root, cfg), cfg["main_ref"])
+    resolved = {}
 
     def usable(b):
+        entry = b.entry
+        if entry.trap and entry.ref is None and resolver.file(entry.path) is None:
+            return False   # a misleading file that is not here cannot mislead
         try:
-            found = maplib.resolve_entry(open_git, b.entry, code_root, cfg["main_ref"], cfg["wiki_dir"])
+            found = resolver.resolve(entry)
         except (wl.GitUnavailable, OSError):
-            found = "ok", b.entry.pointer
+            found = "ok", entry.pointer
         resolved[id(b)] = found
-        # A trap whose misleading file is no longer there cannot mislead.
-        return not b.entry.trap or found[0] in ("ok", "elsewhere")
+        return not entry.trap or found[0] in ("ok", "elsewhere")
 
-    out, pages = [], set()
+    out = []
     for b in mapsearch.search(mapsearch.load(root, cfg), prompt, MAX_POINTERS, usable):
-        pages.add(b.page)
         entry = b.entry
         state, pointer = resolved[id(b)]
         page = wl.wiki_path(root, b.page, cfg)
@@ -163,8 +157,8 @@ def _pointer_lines(root, cfg, prompt, role_chars):
         bare = "%s`%s`%s" % ("trap: " if entry.trap else "", pointer, symbol)
         role = _trim_role(entry.role, role_chars)
         lines = [bare + " — " + role + note, bare + note] if role else [bare + note]
-        out.append([_escape_markup(line) for line in lines])
-    return out, pages
+        out.append((b.page, [_escape_markup(line) for line in lines]))
+    return out
 
 
 def _is_harness_envelope(text):
@@ -199,8 +193,6 @@ def main():
                 payload = json.loads(data)
                 if _is_system_turn(payload):
                     return 0
-                if payload.get("session_id"):
-                    learn_hook.start_prompt(payload["session_id"])
                 raw = payload.get("prompt") or ""
                 payload_cwd = payload.get("cwd")
             else:
@@ -222,11 +214,21 @@ def main():
             max_df_share=_env_share("MAX_DF", 0.03),
         )
         where_left = _env_int("WHERE_CHARS", 480)
-        pointers, pointed = [], set()
-        if where_left:
-            pointers, pointed = _pointer_lines(root, cfg, raw, _env_int("WHERE_ROLE_CHARS", 90))
-            # A page that is only a map has nothing to offer beyond the bullets just searched.
-            # An exact identifier, such as an issue key, is worth the page when no bullet of it is shown.
+        pointed = set()
+        budget = OUTPUT_CHARS - len(CLOSING) - 1
+        prefix = empty = OPENING + "\n"
+        for page, candidates in _pointer_lines(root, cfg, raw, _env_int("WHERE_ROLE_CHARS", 90)) if where_left else ():
+            head = POINTER_HEADER + "\n" if prefix == empty else ""
+            for line in candidates:   # each whole or not at all: a pointer is never cut
+                cost = len(line) + 1
+                if cost <= where_left and len(prefix) + len(head) + cost <= budget:
+                    where_left -= cost
+                    prefix += head + line + "\n"
+                    pointed.add(page)
+                    break
+        # A page that is only a map has nothing to offer beyond its bullets, which were just searched. An
+        # exact identifier, such as an issue key, is still worth the page when no bullet of it is shown.
+        if _env_int("WHERE_CHARS", 480):
             hits[:] = [h for h in hits if h.entry.is_status or (h.idents and h.entry.page not in pointed)
                        or not maplib.is_only_map(root, cfg, h.entry.page)]
         shown = hits[:_env_int("MAX_HITS", 3)]
@@ -267,19 +269,6 @@ def main():
                     if len(body_lines) >= MAX_BODY:
                         break
                 if len(body_lines) >= MAX_BODY:
-                    break
-        if not shown and not body_lines and not pointers:
-            return 0
-        budget = OUTPUT_CHARS - len(CLOSING) - 1
-        prefix = OPENING + "\n"
-        empty = prefix
-        for candidates in pointers:
-            head = POINTER_HEADER + "\n" if prefix == empty else ""
-            for line in candidates:   # each whole or not at all: a pointer is never cut
-                cost = len(line) + 1
-                if cost <= where_left and len(prefix) + len(head) + cost <= budget:
-                    where_left -= cost
-                    prefix += head + line + "\n"
                     break
         pages = ["- " + _show(h.entry, status_page(h.entry.page), root, cfg, entry_chars, status_chars)
                  for h in shown] + body_lines

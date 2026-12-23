@@ -72,10 +72,15 @@ def functions(node, prefix=""):
             yield from functions(child, prefix + child.name + ".")
 
 
+def mapped_symbols():
+    """(file, symbol) of every bullet that can be an answer. A trap cannot."""
+    return {(name, symbol) for page in data.WIKI.values()
+            for trap, name, symbol, _ in map(split_bullet, page[3].strip().split("\n")) if symbol and not trap}
+
+
 def commit_questions(root):
     """[(subject, ["file Class.method", ...])] in a fixed random order."""
-    mapped = {(name, symbol) for page in data.WIKI.values()
-              for _, name, symbol, _ in map(split_bullet, page[3].strip().split("\n")) if symbol}
+    mapped = mapped_symbols()
     log = git(root, "log", "--no-merges", "--format=%x01%H%x02%s", "-U0", "-p", "--", SRC + "*.py", "requests/*.py")
     found = {}
     for commit in log.split("\x01")[1:]:

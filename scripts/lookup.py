@@ -243,8 +243,14 @@ def main(argv):
             picked.setdefault(b.page, set()).add(b.entry.lineno)
 
     def chosen(page, section):
-        """The lines to print: what the hook's ranking picks, else any bullet with a query word, else all."""
-        return () if opts["blocks"] == "all" else picked.get(page) or matching_lines(section, hits.query_prefixes or {})
+        """The lines to print: what the hook's ranking picks, with any bullet that holds a query word when
+        that is nothing or only traps; none of either prints the whole map."""
+        if opts["blocks"] == "all":
+            return ()
+        best = picked.get(page, set())
+        if any(e.lineno in best and not e.trap for e in section.entries):
+            return best
+        return best | matching_lines(section, hits.query_prefixes or {})
 
     map_slots = 3 if opts["blocks"] == "top" else len(top) + len(map_hits)
     if opts["json"]:

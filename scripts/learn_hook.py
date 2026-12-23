@@ -30,8 +30,13 @@ TOOL_KINDS = {"Grep": SEARCH, "Glob": SEARCH, "Read": READ, "Edit": EDIT, "Multi
               "Write": EDIT, "NotebookEdit": EDIT}
 SEARCH_COMMANDS = {"rg", "grep", "egrep", "fgrep", "find", "fd", "ag", "ack"}
 READ_COMMANDS = {"cat", "head", "tail", "sed", "less", "bat", "nl"}
-STATEMENTS = re.compile(r"&&|\|\||[;\n]")
-REDIRECT = re.compile(r"(?<![0-9&>])>{1,2}\s*([^\s;|&<>]+)")
+# Options that take a value, which is neither a pattern nor a place to search. `e` and `f` give the pattern.
+RG_VALUES = (set("efgtTABCmMjrEd"), {"--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--context",
+             "--after-context", "--before-context", "--max-count", "--max-depth", "--max-columns", "--threads", "--replace",
+             "--encoding", "--sort", "--sortr", "--color", "--colors", "--engine", "--pre"})
+GREP_VALUES = (set("efABCmdD"), {"--regexp", "--file", "--context", "--after-context", "--before-context", "--max-count",
+               "--include", "--exclude", "--exclude-dir", "--exclude-from", "--color", "--label"})
+FD_VALUES = (set("etdExXcjS"), {"--extension", "--type", "--max-depth", "--exclude", "--exec", "--color", "--threads", "--size"})
 MAX_COMMAND = 4000
 MAX_STATE_BYTES = 1000000
 STATE_AGE_S = 7 * 86400
@@ -76,17 +81,10 @@ def drop(path):
 
 
 def open_private(path, flags):
-    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600), "w", encoding="utf-8")
-
-
-def start_prompt(session_id):
-    """Forget the counts of an earlier prompt that never reached Stop, such as an interrupted one."""
-    try:
-        state = state_path(session_id, ".jsonl")
-        if state:
-            drop(state)
-    except OSError:
-        pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)   # an existing file keeps its old mode otherwise
+    return os.fdopen(fd, "w", encoding="utf-8")
 
 
 def drop_stale(folder, now):
@@ -102,52 +100,124 @@ def drop_stale(folder, now):
 # ---------------------------------------------------------------- PostToolUse
 
 
+def split_command(command):
+    """The command as pipelines of word lists, with redirect targets apart: [[(words, targets), …], …], or
+    None when it cannot be read for certain. A heredoc's body, and whatever follows it, is left out."""
+    import shlex
+    heredoc = re.search(r"(?<!<)<<-?\s*['\"\\]?\w", command)
+    if heredoc:
+        end = command.find("\n", heredoc.end())
+        command = command if end < 0 else command[:end]
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&<>()\n")
+    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+    pipelines, words, targets, take = [[]], [], [], None
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+
+    def close(new_pipeline):
+        nonlocal words, targets
+        if words or targets:
+            pipelines[-1].append((words, targets))
+        words, targets = [], []
+        if new_pipeline:
+            pipelines.append([])
+
+    for token in tokens:
+        if token and not token.strip(";|&<>()\n"):
+            for op in re.findall(r"&&|\|\||\|&|&>>?|>>|>&|>\||<<<|<<-?|<>|[;|&<>()\n]", token):
+                if op in ("|", "|&"):
+                    close(False)
+                elif op in (">", ">>", ">|"):
+                    descriptor = words.pop() if words and words[-1].isdigit() else "1"
+                    take = "out" if descriptor == "1" else "skip"
+                elif op in ("<", "<<", "<<-", "<<<", ">&", "&>", "&>>", "<>"):
+                    take = "skip"
+                else:
+                    close(True)
+                    take = None
+        elif take:
+            if take == "out":
+                targets.append(token)
+            take = None
+        else:
+            words.append(token)
+    close(False)
+    return [p for p in pipelines if p]
+
+
+def _operands(args, values):
+    """(plain arguments, whether an option already gave the pattern)."""
+    short, long = values
+    plain, given, args = [], False, iter(args)
+    for arg in args:
+        if arg == "--":
+            plain += args
+        elif arg.startswith("--"):
+            name, inline, _ = arg.partition("=")
+            given = given or name in ("--regexp", "--file", "--files")
+            if name in long and not inline:
+                next(args, None)
+        elif arg.startswith("-") and len(arg) > 1:
+            for i, letter in enumerate(arg[1:], 2):
+                if letter in short:
+                    given = given or letter in "ef"
+                    if i == len(arg):
+                        next(args, None)
+                    break
+        else:
+            plain.append(arg)
+    return plain, given
+
+
 def _existing(words, cwd):
-    paths = (os.path.join(cwd, w.strip("'\"")) for w in words[:20])
+    paths = (os.path.normpath(os.path.join(cwd, w)) for w in words[:20])
     return [p for p in paths if os.path.exists(p)]
 
 
 def _search_scope(program, args, cwd):
-    """The existing paths a search command names, else the directory it runs in. The first plain argument
-    of a grep-like command is the pattern, so it is never looked at."""
-    plain = [a for a in args if not a.startswith("-")]
+    """The existing paths a search command names, else the directory it runs in. A pattern or an option's
+    value is never looked at, even when a file of that name exists."""
     if program == "find":
-        plain = args[:next((i for i, a in enumerate(args) if a.startswith(("-", "(", "!"))), len(args))]
-    elif not any(a in ("-e", "-f", "--files") or a.startswith(("--regexp", "--file=")) for a in args):
-        plain = plain[1:]
-    return _existing(plain, cwd) or [cwd]
+        places = args[:next((i for i, a in enumerate(args) if a.startswith(("-", "(", "!"))), len(args))]
+    else:
+        values = FD_VALUES if program == "fd" else RG_VALUES if program in ("rg", "ag", "ack") else GREP_VALUES
+        places, given = _operands(args, values)
+        places = places if given and program != "fd" else places[1:]
+    # An unexpanded pattern such as `src/*.py` searches below its fixed part.
+    places = [re.split(r"[*?\[{]", p)[0].rpartition("/")[0] or "." if re.search(r"[*?\[{]", p) else p for p in places]
+    return _existing(places, cwd) if places else [os.path.normpath(cwd)]
 
 
 def classify_command(command, cwd="."):
-    """[(kind, paths)] for what a shell command searches, prints or edits.
+    """[(kind, paths)] for what a shell command searches, prints or edits; [] when it cannot be read.
 
-    Only the first command of a pipeline counts, so `npm test | grep FAIL` is not a search; `tee` counts
-    anywhere. Text from a heredoc on is ignored. Quoting is not parsed: only words that name an existing
-    path are kept, and never a search pattern."""
+    Only the first command of a pipeline counts, so `npm test | grep FAIL` is not a search, except that
+    `tee` writes anywhere in it. Only paths that exist are kept."""
     events = []
-    for statement in STATEMENTS.split(command[:MAX_COMMAND].partition("<<")[0]):
-        pipeline = [part.split() for part in statement.split("|")]
-        parts = pipeline[0]
-        if not parts:
+    for pipeline in split_command(command[:MAX_COMMAND]) or []:
+        words, targets = pipeline[0]
+        if not words:
             continue
-        program, args = os.path.basename(parts[0]), parts[1:]
+        program, args = os.path.basename(words[0]), words[1:]
         if program == "cd" and args:
-            cwd = os.path.join(cwd, args[0].strip("'\""))
+            cwd = os.path.join(cwd, args[0])
             continue
-        written = [w for part in pipeline[1:] if part and part[0] == "tee" for w in part[1:] if not w.startswith("-")]
+        plain = [a for a in args if not a.startswith("-")]
+        written = [w for part, _ in pipeline if part and part[0] == "tee" for w in part[1:] if not w.startswith("-")]
         if program in READ_COMMANDS or program in ("echo", "printf"):
-            written += [w for w in REDIRECT.findall(statement) if w != "/dev/null"]
+            written += [w for _, out in pipeline for w in out if w != "/dev/null"]
         if program == "sed" and any(a.startswith(("-i", "--in-place")) for a in args):
-            written += [a for a in args if not a.startswith("-")]
+            written += plain
         if written:
             events.append((EDIT, _existing(written, cwd)))
-        elif program in SEARCH_COMMANDS:
-            events.append((SEARCH, _search_scope(program, args, cwd)))
-        elif parts[:2] == ["git", "grep"]:
-            events.append((SEARCH, _search_scope("grep", args[1:], cwd)))
+        elif program in SEARCH_COMMANDS or words[:2] == ["git", "grep"]:
+            scope = _search_scope("grep" if program == "git" else program, args[1:] if program == "git" else args, cwd)
+            if scope:
+                events.append((SEARCH, scope))
         elif program in READ_COMMANDS:
-            events.append((READ, [p for p in _existing([a for a in args if not a.startswith(("-", ">"))], cwd)
-                                  if os.path.isfile(p)]))
+            events.append((READ, [p for p in _existing(plain, cwd) if os.path.isfile(p)]))
     return events
 
 
@@ -170,16 +240,16 @@ def count(payload):
         return
     # One write per call keeps lines whole when tools run in parallel.
     with open_private(state, os.O_APPEND) as handle:
-        handle.write("".join(json.dumps({"k": kind, "f": paths, "p": payload.get("prompt_id"),
-                                         "a": bool(payload.get("agent_id"))}) + "\n" for kind, paths in events))
+        handle.write("".join(json.dumps({"k": kind, "f": paths, "p": payload.get("prompt_id")}) + "\n"
+                             for kind, paths in events))
 
 
 # ---------------------------------------------------------------- Stop
 
 
 def load_events(state, prompt_id):
-    """This prompt's events. `start_prompt` clears what an interrupted turn left behind; without it, events
-    of an older prompt are still told apart by ID, except a subagent's, whose ID may differ."""
+    """This prompt's events, told apart by the ID each one carries. A turn the user interrupted, or a
+    subagent still running from an earlier one, leaves events of another prompt behind."""
     events = []
     try:
         with open(state, encoding="utf-8") as handle:
@@ -188,7 +258,7 @@ def load_events(state, prompt_id):
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if row.get("a") or not prompt_id or row.get("p") in (None, prompt_id):
+                if not prompt_id or row.get("p") in (None, prompt_id):
                     events.append(row)
     except OSError:
         pass
@@ -262,8 +332,8 @@ def build_reason(effort, unmapped, mapped, root, wiki_rel, root_opt):
         "2. Draft at most 3 bullets for the page of that topic in `%s/`: - `path` `Symbol` — role. The role is "
         "search words, not prose: what it does, then the words the user used, in their language. Start with "
         "`Trap: ` only for a file you opened here and that misled you. No page fits: `%s template`." % (wiki, tool),
-        "3. Run `%s%s check --page PAGE.md -- 'BULLET'` on each draft (`--replace N` to reword bullet N). Only if "
-        "it prints OK, write it to the page." % (tool, root_opt),
+        "3. Run `%s%s check --page PAGE.md -- 'BULLET'` on each draft (`--replace N` to reword bullet N; without "
+        "`--page` for a new page). Only if it prints OK, write it to the page." % (tool, root_opt),
         "4. Repeat step 1 once. If the answer is still missing, reword the role once and leave it at that.",
         "Skip it all if this was a one-off or you are unsure. Do not commit. Do not repeat your answer; end with "
         "one line: what you added, or that nothing was worth adding.",

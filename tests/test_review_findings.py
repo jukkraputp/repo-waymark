@@ -118,7 +118,7 @@ class Search(unittest.TestCase):
     def load(self, *bullets, title="Topic"):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        filler = ["`f/x%d.py` `helper%d` — filler number %d" % (i, i, i) for i in range(6)]
+        filler = ["`f/x%d.py` `helper%d` — filler number %d" % (i, i, i) for i in range(min(6, 12 - len(bullets)))]
         page = "# %s\n\n<!-- wiki-map v1 -->\n## Where to look\n\n" % title + "".join("- %s\n" % b for b in list(bullets) + filler)
         make_wiki(d.name, {"t.md": page}, "- [T](t.md) — x\n")
         return mapsearch.load(d.name, wl.config_for(d.name))
@@ -161,8 +161,8 @@ class Search(unittest.TestCase):
 
 
 class Definitions(unittest.TestCase):
-    def changed(self, before, after, symbol):
-        a, b = maplib.definition(before, symbol), maplib.definition(after, symbol)
+    def changed(self, before, after, symbol, path="a.py"):
+        a, b = maplib.definition(before, symbol, path), maplib.definition(after, symbol, path)
         return a is not None and b is not None and a != b
 
     def test_the_named_owner_is_compared(self):
@@ -185,10 +185,12 @@ class Definitions(unittest.TestCase):
             "rust": ("impl Cart {\n    pub fn total(&self) -> u32 {\n        %d\n    }\n}\n", "Cart.total"),
             "python constant": ("ROWS = {\n    'a': %d,\n}\n", "ROWS"),
         }
+        ends = {"dart": "dart", "typescript": "ts", "go": "go", "luau": "luau", "java": "java", "rust": "rs", "python": "py"}
         for name, (text, symbol) in cases.items():
             with self.subTest(name):
-                self.assertTrue(self.changed(text % 1, text % 2, symbol), maplib.definition(text % 1, symbol))
-                self.assertIsNotNone(maplib.definition(text % 1, symbol))
+                path = "a." + ends[name.split()[0]]
+                self.assertIsNotNone(maplib.definition(text % 1, symbol, path))
+                self.assertTrue(self.changed(text % 1, text % 2, symbol, path))
 
     def test_decorators_belong_to_the_definition(self):
         text = "@app.get('/%s')\ndef handler():\n    return 1\n"
@@ -197,9 +199,11 @@ class Definitions(unittest.TestCase):
         self.assertTrue(self.changed(long % "old", long % "new", "handler"))
 
     def test_a_call_is_not_a_definition(self):
-        for text in ("return total(1)\n", "await total(1)\n", "x = total(1)\n", "if total(1) {\n}\n", "from a import total\n"):
+        for path, text in (("a.ts", "return total(1);\n"), ("a.ts", "await total(1);\n"), ("a.py", "x = total(1)\n"), ("a.go", "if total(1) {\n}\n"),
+                           ("a.py", "from a import total\n"), ("a.dart", "test('x', () {\n  total();\n});\n"), ("a.kt", "total(1) {\n}\n"),
+                           ("a.txt", "def total(): pass\n")):
             with self.subTest(text=text):
-                self.assertIsNone(maplib.definition(text, "total"))
+                self.assertIsNone(maplib.definition(text, "total", path))
 
 
 class Learning(Repo):
@@ -260,11 +264,10 @@ class Learning(Repo):
                 self.read("src/b.py")
                 self.assertIsNone(self.stop())
 
-    def test_a_new_prompt_starts_clean(self):
+    def test_an_interrupted_prompt_does_not_count_for_the_next(self):
         for _ in range(6):
             self.tool("Grep", pattern="x", agent_id="old", prompt_id="old")
         self.read(agent_id="old", prompt_id="old")
-        self.send("prompt_hook.py", hook_event_name="UserPromptSubmit", prompt="hello there")
         self.assertIsNone(self.stop())
 
     def test_a_mapped_file_must_be_on_main_ref_too(self):

@@ -18,6 +18,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import definitions  # noqa: E402
 import wikilib as wl  # noqa: E402
 
 MAP_MARKER = "<!-- wiki-map v1 -->"
@@ -39,23 +40,8 @@ _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
 _SYMBOL_SPLIT = re.compile(r"\.|::|#")
 _CHECKED = re.compile(r"^Checked at `([0-9a-f]{7,40})`")
 MAX_MOVE_CANDIDATES = 60
+MAX_MOVE_SEARCHES = 4   # per prompt
 
-# Recognizing definitions line by line, for the common languages. `%s` is the escaped name.
-_MODIFIERS = (r"(?:(?:export|default|declare|pub(?:\([^)]*\))?|public|private|protected|internal|static|final|abstract|async"
-              r"|override|virtual|inline|extern|sealed|open|suspend|external|readonly|factory|late|unsafe|local|covariant)\s+)*")
-_KEYWORDS = (r"(?:class|def|func|function\*?|fn|fun|interface|enum|struct|type|trait|mixin|extension|module|namespace|object"
-             r"|record|typedef|const|let|var|val|get|set)")
-_NOT_TYPES = (r"(?!(?:return|new|await|throw|else|case|yield|in|not|and|or|if|while|for|do|del|raise|assert|print|delete"
-              r"|typeof|import|from|using|package|goto|defer|go|switch|match|with|echo|end|then)\b)")
-_TYPE = _NOT_TYPES + r"[A-Za-z_][\w.]*(?:<[^()=]*>)?[\[\]?*&]*"
-_DEFINITIONS = tuple(r"^\s*" + p for p in (
-    _MODIFIERS + _KEYWORDS + r"\s+(?P<owner>(?:\w+[.:]+)*)%s(?!\w)",                  # def x, class X, function M.x
-    r"func\s*\((?P<owner>[^)]*)\)\s*%s(?!\w)",                                      # func (c *Cart) X
-    _MODIFIERS + _TYPE + r"\s+(?:(?:get|set)\s+|(?P<owner>(?:\w+::)+))?%s\s*(?:<[^()]*>)?(?:\(|=>|\{)",   # int x(, T Cart::x(
-    _MODIFIERS + r"(?!(?:if|for|while|switch|catch|with|return)\b)%s\s*(?:<[^()]*>)?\([^;]*\)\s*(?::[^={;]+)?\{\s*$",   # x(a) {
-))
-_ASSIGNMENT = r"^(?:(?P<owner>(?:\w+[.:])+))?%s\s*(?::[^=]+)?=(?![=>])"                 # ROWS = {, M.x = function
-_CONTAINER = r"\b(?:class|struct|interface|trait|mixin|extension|impl|enum|object|module|namespace|record|type)\b.*(?<!\w)%s(?!\w)"
 
 class MapEntry(object):
     """One map bullet. `ref` is None for a pointer into `main_ref`."""
@@ -333,150 +319,140 @@ def has_symbol(text, symbol):
     return not name or bool(re.search(r"(?<!\w)%s(?!\w)" % re.escape(name), text))
 
 
-def _indent(line):
-    return len(line) - len(line.lstrip())
-
-
-def _owned(lines, at, written, owner):
-    """Whether the definition on line `at` belongs to `owner`: written next to the name, or enclosing it."""
-    if re.search(r"(?<!\w)%s(?!\w)" % re.escape(owner), written or ""):
-        return True
-    depth = _indent(lines[at])
-    for line in reversed(lines[:at]):
-        if line.strip() and _indent(line) < depth:
-            if re.search(_CONTAINER % re.escape(owner), line):
-                return True
-            depth = _indent(line)
-            if depth == 0:
-                break
-    return False
-
-
-def find_definitions(text, symbol, path=None):
-    """Indexes of the lines that define the symbol. With an owner, as in `Cart.total`, only definitions of
-    that owner count; an owner that is just the file's own name is ignored. Calls, imports and other
-    mentions never count. Heuristic: an unusual declaration is missed, not guessed."""
-    parts = [p.strip() for p in _SYMBOL_SPLIT.split(symbol.partition("(")[0]) if p.strip()]
-    if not parts:
-        return []
-    name, owner = re.escape(parts[-1]), parts[-2] if len(parts) > 1 else None
-    if owner and path and owner == posixpath.splitext(posixpath.basename(path))[0]:
-        owner = None
+def definition(text, symbol, path):
+    """The lines that define the symbol, or None when that is not certain: the language is unknown, there is
+    no definition, or there are several that are not overloads of one name."""
+    found = definitions.find(path, text, symbol)
+    if not found or len({names for names, _, _ in found}) > 1:
+        return None
     lines = text.replace("\r\n", "\n").split("\n")
-    mentions = [i for i, line in enumerate(lines) if parts[-1] in line]
-    for patterns in (_DEFINITIONS, (_ASSIGNMENT,)):
+    return [line.rstrip() for _, start, end in found for line in lines[start:end] if line.strip()]
+
+
+class Resolver(object):
+    """Says where a bullet's pointer leads now. One per prompt: it opens Git only when a bullet does not
+    hold in the checkout, asks each question once, and searches the repository a few times at most."""
+
+    def __init__(self, code_root, wiki_path, main_ref):
+        self.code_root, self.main_ref = code_root, main_ref
+        self.real_root, self.real_wiki = os.path.realpath(code_root), os.path.realpath(wiki_path)
+        self._git, self._moves, self.searches = None, {}, 0
+
+    @property
+    def git(self):
+        if self._git is None:
+            self._git = wl.Git(self.code_root)
+        return self._git
+
+    def file(self, path):
+        """Absolute path of a regular file of the checkout, outside the wiki, or None."""
+        real = os.path.realpath(os.path.join(self.code_root, path))
+        inside = real.startswith(self.real_root + os.sep) and not real.startswith(self.real_wiki + os.sep)
+        return real if inside and os.path.isfile(real) else None
+
+    def text(self, path):
+        real = self.file(path)
+        return wl.read(real) if real and os.path.getsize(real) <= MAX_SYMBOL_FILE_BYTES else None
+
+    def mentions(self, path, symbol):
+        text = self.text(path) if symbol else ""
+        return text is None or has_symbol(text, symbol)
+
+    def renamed(self, path):
+        """Where Git says the file went, staged or committed, or None."""
+        for _ in range(3):
+            rc, out = self.git.run("diff", "-M", "--name-status", "--diff-filter=R", "--relative", "-z", "HEAD")
+            pairs = out.split("\0") if rc == 0 else []
+            target = {pairs[k + 1]: pairs[k + 2] for k in range(0, len(pairs) - 2, 3)}.get(path)
+            if target is None:
+                rc, sha = self.git.run("log", "-1", "--no-renames", "--diff-filter=D", "--format=%H", "--", path)
+                if rc != 0 or not sha.strip():
+                    return None
+                rc, out = self.git.run("diff-tree", "-r", "-M", "--root", "--no-commit-id", "--name-status", "--diff-filter=R",
+                                       "--relative", "-z", sha.strip())
+                pairs = out.split("\0") if rc == 0 else []
+                target = {pairs[k + 1]: pairs[k + 2] for k in range(0, len(pairs) - 2, 3)}.get(path)
+            if target is None or self.file(target):
+                return target
+            path = target
+        return None
+
+    def defined_in(self, symbol):
+        """The one tracked source file that certainly defines the symbol, or None."""
+        name = symbol_name(symbol)
+        rc, out = self.git.run("grep", "-lzwF", "-e", name)
+        paths = [p for p in out.split("\0") if p] if rc == 0 else []
+        if len(paths) > MAX_MOVE_CANDIDATES:
+            return None
         found = []
-        for i in mentions:
-            match = next((m for m in (re.search(p % name, lines[i]) for p in patterns) if m), None)
-            if match and (owner is None or _owned(lines, i, match.groupdict().get("owner"), owner)):
-                found.append(i)
-        if found:
-            return found
-    return []
+        for path in paths:
+            if not os.path.islink(os.path.join(self.code_root, path)) and definitions.find(path, self.text(path) or "", symbol):
+                found.append(path)
+        return found[0] if len(found) == 1 else None
 
+    def moved(self, entry, path):
+        key = (path if self.file(path) is None else None, entry.symbol)
+        if key not in self._moves:
+            target = None
+            if key[0]:
+                target = self.renamed(path)
+                target = target if target and self.mentions(target, entry.symbol) else None
+            if target is None and entry.symbol:
+                target = self._defined(entry.symbol)
+            self._moves[key] = target
+        return self._moves[key]
 
-def _span(lines, start):
-    """The definition's lines from its decorators down to the next line that is not indented deeper."""
-    depth = _indent(lines[start])
-    end = start + 1
-    while end < len(lines):
-        body = lines[end].strip()
-        if body and _indent(lines[end]) <= depth and body[0] not in "})]{":
-            break
-        end += 1
-    while start > 0 and lines[start - 1].strip():
-        above = start - 1
-        while above > 0 and (_indent(lines[above]) > depth or lines[above].strip()[:1] in (")", "]")):
-            above -= 1   # inside a decorator written over several lines
-        if _indent(lines[above]) != depth or not lines[above].strip().startswith(("@", "#[")):
-            break
-        start = above
-    return [line.rstrip() for line in lines[start:end] if line.strip()]
+    def _defined(self, symbol):
+        key = ("defined", symbol)
+        if key not in self._moves:
+            self.searches += 1
+            self._moves[key] = self.defined_in(symbol) if self.searches <= MAX_MOVE_SEARCHES else None
+        return self._moves[key]
 
-
-def definition(text, symbol, path=None):
-    """The symbol's definition as a list of lines, or None when there is none or, without an owner to tell
-    them apart, more than one."""
-    starts = find_definitions(text, symbol, path)
-    if not starts or (len(starts) > 1 and len(_SYMBOL_SPLIT.split(symbol.partition("(")[0])) < 2):
-        return None
-    lines = text.replace("\r\n", "\n").split("\n")
-    return [line for start in starts for line in _span(lines, start)]
-
-
-def _project_file(code_root, path):
-    """Absolute path of a regular file inside the project, following links, or None."""
-    real = os.path.realpath(os.path.join(code_root, path))
-    return real if real.startswith(os.path.realpath(code_root) + os.sep) and os.path.isfile(real) else None
-
-
-def _read_code(real):
-    return wl.read(real) if os.path.getsize(real) <= MAX_SYMBOL_FILE_BYTES else None
-
-
-def find_moved(git, entry, code_root, wiki_rel):
-    """The one file of the checkout, outside the wiki, that defines the entry's symbol (or, without a
-    symbol, carries its file name). None when there is none or no clear one."""
-    base = posixpath.basename(entry.path)
-    wiki = wiki_rel.replace(os.sep, "/").strip("/")
-    names = [p.strip() for p in _SYMBOL_SPLIT.split((entry.symbol or "").partition("(")[0]) if p.strip()][-2:]
-    if names:
-        args = ["grep", "-lzwF", "--all-match"] + [a for n in names for a in ("-e", n)] + ["--", ".", ":(exclude)" + wiki]
-        rc, out = git.run(*args)
-        if rc != 0 and len(names) > 1:   # the owner may be the file itself, as in `client.connect`
-            rc, out = git.run("grep", "-lzwF", "-e", names[-1], "--", ".", ":(exclude)" + wiki)
-    else:
-        rc, out = git.run("ls-files", "-z", "--", base, "*/" + base)
-    paths = [p for p in out.split("\0") if p and p != posixpath.normpath(entry.path) and not p.startswith(wiki + "/")]
-    if rc != 0 or len(paths) > MAX_MOVE_CANDIDATES:
-        return None
-    found = []
-    for path in paths:
-        real = _project_file(code_root, path)
-        if real and (not names or find_definitions(_read_code(real) or "", entry.symbol, path)):
-            found.append(path)
-    same = [p for p in found if posixpath.basename(p) == base]
-    found = same if len(same) == 1 else found
-    return found[0] if len(found) == 1 else None
-
-
-def resolve_entry(git_factory, entry, code_root, main_ref, wiki_rel):
-    """(state, pointer) for showing a bullet now. The checkout is what the agent works in, so a plain
-    pointer is read there first; `git_factory` is only called when the bullet does not plainly hold.
-
-    `ok` holds. `moved`: the symbol or file is now at the returned path. `elsewhere`: the file mentions the
-    symbol but the returned file defines it. `symbol`: the file is there, the symbol is not. `gone`: neither
-    was found."""
-    path = posixpath.normpath(entry.path)
-    real = _project_file(code_root, path)
-    if entry.ref is not None:
-        git = git_factory()
-        commit = git.commit(entry.ref) if git.ok else None
-        oid = blob_at(git, commit, git.project_path(path)) if commit else None
-        if oid:
-            if real and git.is_ancestor(commit, "HEAD"):
-                pass   # merged: the checkout has it, so judge it as a plain pointer
-            else:
-                text = blob_text(git, oid)
-                return ("ok" if text is None or has_symbol(text, entry.symbol) else "symbol"), "%s:%s" % (entry.ref, path)
-    if real:
-        text = _read_code(real) if entry.symbol else None
-        if text is None or find_definitions(text, entry.symbol, path):
+    def resolve(self, entry):
+        """(state, pointer). `ok` holds. `moved`: the file or symbol is now at the returned path.
+        `elsewhere`: the file only uses the symbol and the returned file defines it. `symbol`: the file is
+        there, the symbol is not. `gone`: neither was found."""
+        path = posixpath.normpath(entry.path)
+        if path.startswith("../") or posixpath.isabs(path):
+            return "gone", entry.pointer
+        here = self.file(path) is not None and self.mentions(path, entry.symbol)
+        if entry.ref is not None:
+            return self._resolve_ref(entry, path, here)
+        if here:
+            if entry.symbol and path.endswith(".py"):   # the one language where "not defined here" is certain
+                text = self.text(path)
+                name = re.escape(symbol_name(entry.symbol))
+                if text and not re.search(r"^\s*(?:(?:async\s+)?def|class)\s+%s\b|\b%s\s*(?::[^=\n]+)?=(?!=)" % (name, name), text, re.M) \
+                        and definitions.find(path, text, entry.symbol) == [] and self.git.ok:
+                    target = self._defined(entry.symbol)
+                    if target:
+                        return "elsewhere", target
             return "ok", path
-        moved = find_moved(git_factory(), entry, code_root, wiki_rel)
-        if has_symbol(text, entry.symbol):
-            return ("elsewhere", moved) if moved else ("ok", path)
-        return ("moved", moved) if moved else ("symbol", path)
-    git = git_factory()
-    if not git.ok:
-        return "ok", entry.pointer   # nothing to check against
-    moved = find_moved(git, entry, code_root, wiki_rel)
-    if moved:
-        return "moved", moved
-    commit = git.commit(main_ref)
-    if commit and not path.startswith("../") and blob_at(git, commit, git.project_path(path)):
-        return "ok", "%s:%s" % (main_ref, path)
-    return ("gone", entry.pointer) if commit or git.commit("HEAD") else ("ok", entry.pointer)
+        if not self.git.ok:
+            return ("symbol", path) if self.file(path) else ("ok", entry.pointer)   # nothing to check against
+        target = self.moved(entry, path)
+        if target:
+            return "moved", target
+        if self.file(path):
+            return "symbol", path
+        commit = self.git.commit(self.main_ref)
+        if commit and blob_at(self.git, commit, self.git.project_path(path)):
+            return "ok", "%s:%s" % (self.main_ref, path)
+        return ("gone", entry.pointer) if commit or self.git.commit("HEAD") else ("ok", entry.pointer)
+
+    def _resolve_ref(self, entry, path, here):
+        """A pointer that names its ref is judged there, and becomes a plain one once the checkout has it."""
+        if not self.git.ok:
+            return "ok", path if here else entry.pointer
+        commit = self.git.commit(entry.ref)
+        oid = blob_at(self.git, commit, self.git.project_path(path)) if commit else None
+        if oid is None:
+            return ("ok", path) if here else ("gone", entry.pointer)
+        if here and self.git.is_ancestor(commit, "HEAD"):
+            return "ok", path
+        text = blob_text(self.git, oid) if entry.symbol else None
+        return ("ok" if text is None or has_symbol(text, entry.symbol) else "symbol"), "%s:%s" % (entry.ref, path)
 
 
 def changed_since_written(section, git, main_ref, page_rel):

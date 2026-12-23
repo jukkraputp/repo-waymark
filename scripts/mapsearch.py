@@ -31,14 +31,16 @@ _TOKEN = re.compile(r"[a-z]+|[0-9]{2,}")
 _CAMEL = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::|#)[A-Za-z_][A-Za-z0-9_]*)*")
 MAX_FOREIGN_CHARS = 8000
-MIN_PHRASE = 4
-# Thai words that ask, rather than say what about. They are cut from both ends of a phrase.
-_THAI_FILLER = sorted("""ช่วย หน่อย ครับ คับ ค่ะ คะ นะ จ้า ให้ แก้ แก้ไข ดู ที ด้วย ไหม มั้ย อยาก อยากให้ ต้องการ ทำ เลย แล้ว ยังไง
-อย่างไร อะไร ทำไม ตรงไหน ที่ไหน ไหน ไฟล์ โค้ด บั๊ก บัก ปัญหา เพิ่ม ลบ เช็ค เช็ก ตรวจ หา เปลี่ยน ตอนนี้ ผม เรา ของ และ หรือ ที่ มี เป็น อยู่ ได้ ไม่ได้
-นี้ นั้น อัน ตัว บอกว่า ว่า เมื่อ ถ้า จะ กับ ใน จาก ลอง ต่อ สรุป เขียน อธิบาย""".split(), key=len, reverse=True)
+MIN_PHRASE = 4            # shortest phrase that can equal a phrase of the prompt
+MIN_INSIDE = 7           # shortest phrase that counts when one merely contains the other
+# Polite and asking words around what a Thai prompt is about. Words that say what to do stay: adding a
+# product is not deleting one.
+_THAI_BEFORE = ("ช่วย", "รบกวน", "อยากให้", "อยาก", "ตอนนี้", "ดู", "แก้")
+_THAI_AFTER = ("ครับ", "คับ", "ค่ะ", "คะ", "นะ", "จ้า", "หน่อย", "ด้วย", "ไหม", "มั้ย", "เลย", "ยังไง", "อย่างไร", "ตรงไหน", "ที่ไหน", "ทำ", "ให้")
 # Talk about the repository itself. The words count only for bullets that use the same phrase.
-_WORKFLOW = re.compile(r"\b(?:pull|merge|change|feature)\s+requests?\b|\bmerge\s+conflicts?\b|\bcommit\s+messages?\b"
-                       r"|\brelease\s+notes?\b|\bcode\s+reviews?\b|\bgit\s+[a-z]+\b", re.I)
+_WORKFLOW = re.compile(r"\bpull\s+requests?\b|\bmerge\s+requests?\b(?!\s+(?!from\b|for\b|by\b|to\b|and\b|is\b|on\b|in\b|with\b|that\b"
+                       r"|please\b|now\b)[a-z])|\bmerge\s+conflicts?\b|\bcommit\s+messages?\b|\brelease\s+notes?\b|\bcode\s+reviews?\b"
+                       r"|\bgit\s+(?:add|commit|push|pull|merge|rebase|status|log|diff|stash|checkout|switch|tag)\b", re.I)
 
 @lru_cache(maxsize=None)
 def stem(word):
@@ -67,46 +69,54 @@ def terms(text):
             if (len(w) >= 3 or w.isdigit()) and w not in STOP}
 
 
-def _trim_filler(run):
-    changed = True
-    while changed:
-        changed = False
-        for word in _THAI_FILLER:
-            if run.startswith(word):
-                run, changed = run[len(word):], True
-            if run.endswith(word):
-                run, changed = run[:-len(word)], True
-    return run
-
-
 def foreign(text):
-    """Phrases in scripts outside the Latin range, such as Thai, which put no spaces between words: runs of
-    letters and their marks, without the filler around them."""
+    """Phrases in scripts outside the Latin range, such as Thai, which put no spaces between words: each run
+    of letters and their marks, as written and without the polite words around it."""
     if text.isascii():
         return set()
-    runs, run = [], []
+    runs, run = set(), []
     for char in text[:MAX_FOREIGN_CHARS] + " ":
         if char > "\u024f" and unicodedata.category(char)[0] in "LM":
             run.append(char.lower())
         elif run:
-            runs.append("".join(run))
+            runs.add("".join(run))
             run = []
-    return {p for p in map(_trim_filler, runs) if len(p) >= MIN_PHRASE}
+    for full in list(runs):
+        short, last = full, None
+        while short != last:
+            last = short
+            for word in _THAI_BEFORE:
+                rest = short[len(word):]
+                if short.startswith(word) and rest and unicodedata.category(rest[0])[0] == "L":   # not mid-letter
+                    short = rest
+            for word in _THAI_AFTER:
+                if short.endswith(word):
+                    short = short[:-len(word)]
+        if len(short) < MIN_PHRASE:
+            runs.discard(full)   # nothing but politeness
+        runs.add(short)
+    return {p for p in runs if len(p) >= MIN_PHRASE}
 
 
-def exact_names(text):
-    """Folded identifier-shaped tokens of the text: snake_case, camelCase and ALL_CAPS names, and qualified
-    names such as `Git.run` with every shorter form that keeps an owner. File names are left out."""
+def exact_names(text, symbol=False):
+    """Identifier-shaped tokens of the text as tuples of folded parts: ("git", "run") for `Git.run`, and
+    single snake_case, camelCase or ALL_CAPS names. `api.py` is a file name unless the text is a symbol."""
     out = set()
     for token in _IDENT.findall(text):
-        if wl.FILE_EXT.search(token):
-            continue
-        parts = re.split(r"\.|::|#", token)
-        out.update(".".join(parts[i:]).lower() for i in range(len(parts) - 1))
-        name = parts[-1]
-        if len(name) >= 4 and ("_" in name.strip("_") or re.search(r"[a-z][A-Z]", name)):
-            out.add(name.lower())
+        parts = tuple(p.lower() for p in re.split(r"\.|::|#", token))
+        name = re.split(r"\.|::|#", token)[-1]
+        if len(parts) > 1 or (len(name) >= 4 and ("_" in name.strip("_") or re.search(r"[a-z][A-Z]", name))):
+            if symbol or len(parts) == 1 or not wl.FILE_EXT.search(token):
+                out.add((parts, "_" in name.strip("_") or bool(re.search(r"[a-z][A-Z]", name))))
     return out
+
+
+def _same_name(asked, known):
+    """Whether two names agree on every part both give. Owners that conflict do not match, and a plain last
+    part, such as `run`, needs an owner on both sides."""
+    (a, shaped), (b, _) = asked, known
+    size = min(len(a), len(b))
+    return a[-size:] == b[-size:] and (size > 1 or shaped)
 
 
 class Bullet(object):
@@ -125,7 +135,7 @@ class Bullet(object):
         self.weights.update(own)
         self.own = frozenset(own)
         self.file = posixpath.basename(entry.path).lower()
-        self.names = exact_names(symbol + " " + entry.role)
+        self.names = exact_names(symbol, symbol=True) | exact_names(entry.role)
         self.phrases, self.page_phrases = foreign(entry.role), page_phrases
         self.text = (symbol + " " + entry.role).lower()
 
@@ -159,9 +169,18 @@ def load(root, cfg):
     return bullets
 
 
-def _overlap(phrases, prompt_phrases):
-    """How many phrases hold, or are held by, a phrase of the prompt."""
-    return sum(1 for p in phrases if any(p in q or q in p for q in prompt_phrases))
+def _said(phrases, asked):
+    """How well a phrase of the prompt answers to one of the bullet's: 2 when equal, less when one is only
+    part of the other, 0 for a fragment too short to tell anything."""
+    best = 0.0
+    for p in phrases:
+        for q in asked:
+            short, long = sorted((p, q), key=len)
+            if p == q:
+                return 2.0
+            if len(short) >= MIN_INSIDE + (q == short) and short in long:   # part of a role says less than a whole one
+                best = max(best, 1.0 + len(short) / len(long) / 2)
+    return best
 
 
 def search(bullets, prompt, limit, usable=None):
@@ -171,9 +190,10 @@ def search(bullets, prompt, limit, usable=None):
     a script without word spaces. One ordinary word is never enough: `close the issue` is not about
     `Response.close`. Each pointer and symbol is returned once. `usable` may reject a bullet, best first,
     before the cutoff is taken from the best one left."""
-    known = [b.text for b in bullets]
-    wanted = terms(_WORKFLOW.sub(lambda m: m[0] if any(m[0].lower() in text for text in known) else " ", prompt))
-    names = exact_names(prompt)
+    wanted = terms(prompt)
+    talk = [m[0].lower() for m in _WORKFLOW.finditer(prompt)]
+    about_repo = wanted - terms(_WORKFLOW.sub(" ", prompt)) if talk else set()
+    names = exact_names(prompt, symbol=True)
     phrases = foreign(prompt)
     files = set(re.findall(r"[\w-]+\.[a-z]{1,5}\b", prompt.lower()))
     if not bullets or limit <= 0 or len(prompt) > 200000:
@@ -196,16 +216,19 @@ def search(bullets, prompt, limit, usable=None):
     found = []
     for b in bullets:
         score, matched, own = 0.0, 0, 0
-        for options in forms.values():
+        plain = not talk or any(t in b.text for t in talk)
+        for term, options in forms.items():
+            if not plain and term in about_repo:
+                continue
             best = max(((b.weights[t] * w * math.log(1 + len(bullets) / vocabulary[t]), t)
                         for t, w in options.items() if t in b.weights), default=None)
             if best:
                 score += best[0]
                 matched += 1
                 own += best[1] in b.own
-        exact = len(names & b.names)
-        said = _overlap(b.phrases, phrases)
-        score = (score / unit + 1.5 * exact + said + PAGE * bool(_overlap(b.page_phrases, phrases))
+        exact = sum(1 for n in names if any(_same_name(n, known) for known in b.names))
+        said = _said(b.phrases, phrases)
+        score = (score / unit + 1.5 * exact + said + PAGE * bool(_said(b.page_phrases, phrases))
                  + (1.0 if b.file in files else 0))
         if exact or said or (matched >= 2 and own and score >= MIN_SCORE):
             b.score = score

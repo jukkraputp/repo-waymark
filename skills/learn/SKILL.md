@@ -16,7 +16,7 @@ The plugin's Stop hook asks for this by itself after a long search. Use this ski
    ```
 
 2. Draft at most three bullets for the page of that topic in the wiki directory: ``- `path` `Symbol` — role``. Always name a symbol when there is one. Write the role as search words, not prose: what it does, then the words the user used, in their language. The first 90 characters are shown; the rest is still searched. Start with `Trap: ` only for a file that was opened and misled you in this session. When no page fits, `map.py template` prints a new one with its index line.
-3. Check each draft, with `--replace N` to reword bullet N or when the map is full. Only if it prints `OK`, write it to the page.
+3. Check each draft, with `--replace N` to reword bullet N or when the map is full, and without `--page` for a page that does not exist yet. Only if it prints `OK`, write it to the page.
 
    ```bash
    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/map.py" check --page network.md -- '- `src/client.py` `Client.timeout` — request timeout seconds, main backend'

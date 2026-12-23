@@ -17,7 +17,7 @@ MAP = "# Net\n\n<!-- wiki-map v1 -->\n## Where to look\n\n- `src/mapped.py` — 
 class ClassifyCommand(unittest.TestCase):
     def test_kinds(self):
         cases = {
-            "rg timeout src": "s", "git grep -n x": "s", "cd a && grep -rn x .": "s", "find . -name x": "s",
+            "rg timeout scripts": "s", "rg timeout no/such/place": "", "git grep -n x": "s", "cd tests && grep -rn x .": "s", "find . -name x": "s",
             "sed -n 1,40p src/a.py": "r", "cat src/a.py | head": "r", "cat a.py; rg x": "rs",
             "cat > a.py <<'X'\nx\nX": "e", "cat a.py >> b.py": "e", "cat a.py 2>/dev/null": "r", "head a.py > /dev/null": "r",
             "sed -i s/a/b/ a.py": "e", "echo x | tee a.py": "e", "npm test | grep FAIL": "", "git status": "", "ls": "",
@@ -25,7 +25,7 @@ class ClassifyCommand(unittest.TestCase):
         }
         for command, kinds in cases.items():
             with self.subTest(command=command):
-                self.assertEqual("".join(kind for kind, _ in learn_hook.classify_command(command)), kinds)
+                self.assertEqual("".join(kind for kind, _ in learn_hook.classify_command(command, str(SCRIPTS.parent))), kinds)
 
 
 class LearnHook(unittest.TestCase):
@@ -181,7 +181,7 @@ class LearnHook(unittest.TestCase):
     def test_subagent_searches_count_and_older_prompts_do_not(self):
         self.search(6, prompt="old")
         self.read("wrong.py", prompt="old")
-        self.search(5, prompt="other", agent="a1")
+        self.search(5, agent="a1")
         self.read("answer.py")
         reason = self.stop()
         self.assertIn("took 6 searches", reason)
