@@ -71,6 +71,7 @@ DEFAULT_CONFIG = {
     "extra_fields": {},
     "release_tag_pattern": None,
     "merged_label": "main",
+    "learn": True,
 }
 # The Merged value that means "in `main_ref`" is configurable; the other values are fixed.
 MERGED_LABEL_DEFAULT = DEFAULT_CONFIG["merged_label"]
@@ -106,6 +107,8 @@ def _parse_config(path, text):
             or first_token(label) != label or label in reserved):
         raise ConfigError(f"{path}: merged_label must match [a-z0-9][a-z0-9._/-]{{0,31}}, must not end in '.', "
                           f"and must not be one of the other Merged values ({', '.join(reserved)})")
+    if not isinstance(config["learn"], bool):
+        raise ConfigError(f"{path}: learn must be true or false")
     pattern = config["release_tag_pattern"]
     if pattern is not None:
         if not isinstance(pattern, str):

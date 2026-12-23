@@ -18,7 +18,7 @@ class PluginLayout(unittest.TestCase):
     def test_manifests(self):
         plugin = read_json(".claude-plugin/plugin.json")
         self.assertEqual(plugin["name"], "repo-waymark")
-        self.assertEqual(plugin["version"], "0.1.9")
+        self.assertEqual(plugin["version"], "0.2.0")
         self.assertEqual(plugin["license"], "MIT")
         for key in ("displayName", "description", "author", "repository", "homepage", "keywords"):
             self.assertTrue(plugin[key])
@@ -46,7 +46,7 @@ class PluginLayout(unittest.TestCase):
 
     def test_skill_frontmatter(self):
         skills = sorted((ROOT / "skills").glob("*/SKILL.md"))
-        self.assertEqual({p.parent.name for p in skills}, {"workflow", "lookup", "audit", "sync"})
+        self.assertEqual({p.parent.name for p in skills}, {"workflow", "lookup", "audit", "sync", "learn"})
         for path in skills:
             with self.subTest(skill=path.parent.name):
                 text = path.read_text(encoding="utf-8")
@@ -62,6 +62,16 @@ class PluginLayout(unittest.TestCase):
                     self.assertIn("disable-model-invocation: true", front)
                 if path.parent.name == "lookup":
                     self.assertIn("argument-hint: <question or identifier>", front)
+
+    def test_learn_hook_is_registered(self):
+        hooks = read_json("hooks/hooks.json")["hooks"]
+        self.assertEqual(set(hooks), {"UserPromptSubmit", "PostToolUse", "Stop"})
+        for event in ("PostToolUse", "Stop"):
+            hook = hooks[event][0]["hooks"][0]
+            self.assertEqual((hook["command"], hook["args"]),
+                             ("python3", ["${CLAUDE_PLUGIN_ROOT}/scripts/learn_hook.py"]))
+        for tool in ("Read", "Grep", "Glob", "Bash", "Edit", "Write"):
+            self.assertRegex(tool, "^(?:%s)$" % hooks["PostToolUse"][0]["matcher"])
 
     def test_hook_configuration_and_execution(self):
         config = read_json("hooks/hooks.json")

@@ -1,1 +1,18 @@
-{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3","args":["${CLAUDE_PLUGIN_ROOT}/scripts/prompt_hook.py"],"timeout":10,"statusMessage":"Checking repo waymarks…"}]}]}}
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "python3",
+                  "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/prompt_hook.py"],
+                  "timeout": 10, "statusMessage": "Checking repo waymarks…"}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Read|Grep|Glob|Bash|Edit|MultiEdit|Write|NotebookEdit",
+       "hooks": [{"type": "command", "command": "python3",
+                  "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/learn_hook.py"], "timeout": 5}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "python3",
+                  "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/learn_hook.py"], "timeout": 15}]}
+    ]
+  }
+}

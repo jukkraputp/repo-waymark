@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.0]
+
+- The plugin now records pointers by itself. Two new hooks count the searches and reads a prompt needed before its first edit; when there were at least six and it opened files at `main_ref`, the Stop hook continues the turn once and asks Claude to add the missing "Where to look" bullets, traps or keywords. No script edits the wiki: Claude does, with its ordinary file tools, so the permission mode applies and the change is left uncommitted for review. Silent in plan mode and headless runs, at most twice per session, and never twice for the same file. Turn it off with `"learn": false` or `WAYMARK_LEARN=0`; tune it with `WAYMARK_LEARN_MIN_CALLS` and `WAYMARK_LEARN_MAX`.
+- Added `map.py check`, which tests one proposed bullet at a position in a page's map without writing, and the `/repo-waymark:learn` skill to do the same on request.
+
 ## [0.1.9]
 
 - The `post_git.py` reminder and the workflow skill now say to commit a status edit with the work it describes and not to open a pull request or push a commit only to record a merge; `Merged` waits for the topic's next status change, and audit `W3` flags a stale `Merged: no`.

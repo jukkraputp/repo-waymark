@@ -1,7 +1,7 @@
 """The optional "Where to look" map of a topic page: parser and audit checks.
 
 Used by audit.py, lookup.py, prompt_hook.py and map.py. Standard library only, Python 3.9+.
-A map is a list of pointers into the code, written by a person:
+A map is a list of pointers into the code, written by a person or by Claude after a long search:
 
     <!-- wiki-map v1 -->
     ## Where to look

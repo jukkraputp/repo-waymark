@@ -28,6 +28,72 @@ def codes(section, g=None, ref="main"):
     return [c for c, _ in maplib.audit_section(section, g, ref)]
 
 
+class CheckBullet(unittest.TestCase):
+    """`map.py check` judges one proposed bullet and never writes."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        init_git(self.root)
+        for name in ("lib/app.py", "lib/old.py"):
+            path = Path(self.root) / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("class App: pass\n", encoding="utf-8")
+        head = "# %s\n\n<!-- wiki-map v1 -->\n## Where to look\n\n"
+        full = head % "Full" + "".join("- `lib/app.py` `App` — role %d\n" % i for i in range(12))
+        self.wiki = make_wiki(self.root, {
+            "plain.md": "# Plain\n\nAbout.\n", "full.md": full, "status.md": PAGE,
+            "one.md": head % "One" + "- `lib/app.py` `App` — entry\n- `lib/gone.py` — stale already\n",
+            "bad.md": head % "Bad" + "* `lib/app.py` — star\n",
+        }, "# Topics\n- [One](one.md) — x\n", {"main_ref": "main"})
+        git(self.root, "add", ".")
+        git(self.root, "commit", "--quiet", "-m", "base")
+        git(self.root, "checkout", "--quiet", "-b", "feat")
+        (Path(self.root) / "lib/new.py").write_text("x = 1\n", encoding="utf-8")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "--quiet", "-m", "feature")
+
+    def check(self, *args):
+        before = {p.name: p.read_bytes() for p in self.wiki.iterdir()}
+        run = run_tool("map.py", "--root", self.root, "check", *args, cwd=self.root)
+        self.assertEqual({p.name: p.read_bytes() for p in self.wiki.iterdir()}, before)
+        return run.returncode, run.stdout + run.stderr
+
+    def test_results(self):
+        old = "- `lib/old.py` `App` — legacy"
+        cases = [
+            (("--page", "plain.md", "--", old), 0, "OK bullet 1 of 1"),
+            (("--", old), 0, "in a new page"),
+            (("--page", "status.md", "--", old), 0, "OK bullet 1 of 1"),
+            (("--page", "one.md", "--at", "1", "--", old), 0, "OK bullet 1 of 3"),
+            (("--page", "one.md", "--", old), 0, "OK bullet 3 of 3"),
+            (("--page", "one.md", "--replace", "2", "--", old), 0, "OK bullet 2 of 2"),
+            (("--page", "full.md", "--replace", "12", "--", old), 0, "only lookup shows it"),
+            (("--page", "full.md", "--", old), 1, "--replace N"),
+            (("--page", "one.md", "--at", "1", "--", "- `lib/app.py` `App` — again"), 1, "DUPLICATE same pointer and symbol as bullet 1"),
+            (("--page", "one.md", "--", "- `./lib/app.py` `App` — again"), 1, "DUPLICATE same pointer and symbol as bullet 1"),
+            (("--page", "one.md", "--replace", "1", "--", "- `lib/app.py` `App` — better"), 0, "OK bullet 1 of 2"),
+            (("--page", "plain.md", "--", "- `lib/app.py` `App` — entry"), 0, "note: one.md already has this pointer"),
+            (("--page", "one.md", "--", "- `lib/new.py` — new"), 1, "W7"),
+            (("--page", "one.md", "--", "- `feat:lib/new.py` — new"), 0, "OK"),
+            (("--page", "one.md", "--", "- `lib/old.py` `Nope` — x"), 1, "W8"),
+            (("--page", "one.md", "--", "- `lib/old.py:3` — x"), 1, "W8"),
+            (("--page", "one.md", "--", "- `lib/old.py`"), 1, "S18"),
+            (("--page", "one.md", "--", "lib/old.py"), 1, "S18"),
+            (("--page", "one.md", "--", "- `.claude/memory/one.md` — x"), 1, "WIKI"),
+            (("--page", "bad.md", "--", old), 2, "fix the page's map first"),
+            (("--page", "one.md", "--at", "9", "--", old), 2, "--at must be 1 to 3"),
+            (("--page", "one.md", "--replace", "0", "--", old), 2, "--replace must be 1 to 2"),
+            (("--page", "nope.md", "--", old), 2, "not a topic page"),
+            (("--page", "../x.md", "--", old), 2, "not a topic page"),
+        ]
+        for args, code, text in cases:
+            with self.subTest(args=args):
+                got, out = self.check(*args)
+                self.assertEqual(got, code, out)
+                self.assertIn(text, out)
+
+
 class ParseMap(unittest.TestCase):
     def test_no_marker_is_none(self):
         self.assertIsNone(maplib.parse_map("# T\n\ntext\n"))

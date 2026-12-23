@@ -9,6 +9,7 @@ Add `.repo-waymark.json` at the project root when it needs to override the defau
 | `extra_fields` | `{}` | Project-specific status fields keyed by the name used in the block. Each field has a nonempty `vocab` of single tokens, a `label` for the generated index, and an optional `omit_when` token. A configured field remains required in the block even if its current token omits it from the index. |
 | `release_tag_pattern` | `null` | Python regular expression that matches complete release tag strings in topic text. A match without a Git tag raises `G2`. The default disables this scan. |
 | `merged_label` | `main` | The `Merged` value that means "in `main_ref`". Lowercase, matching `[a-z0-9][a-z0-9._/-]{0,31}`, not ending in `.`, and not one of `no`, `integration`, `partial`, `n/a`, or `unknown`. With a non-default label, a block that writes `Merged: main` is invalid (`S3`) until it uses the label. |
+| `learn` | `true` | Whether the Stop hook asks Claude to record pointers after a long search. See [below](#learning-from-long-searches). |
 
 ```json
 {
@@ -39,3 +40,15 @@ Blocks then write ``- **Merged:** staging — in `origin/staging`, not in `origi
 The CLI resolves the project from `--root DIR`, then `WAYMARK_ROOT`. Without either, it walks up from `CLAUDE_PROJECT_DIR` or the working directory, stopping at a Git checkout boundary. Hooks start at the hook input's `cwd` instead, which follows Claude into a worktree, and fall back to `CLAUDE_PROJECT_DIR` when it has no wiki. Discovery looks for `.repo-waymark.json` or a default wiki with category indexes. Set `WAYMARK_GIT_ROOT` to use a separate local checkout for Git evidence, such as when working on an exported wiki.
 
 The prompt hook supports `WAYMARK_HOOK_MIN_KEYWORDS` (default `2`), `WAYMARK_HOOK_MAX_DF` (`0.03`), `WAYMARK_HOOK_MAX_HITS` (`3`), `WAYMARK_HOOK_ENTRY_CHARS` (`160`), `WAYMARK_HOOK_STATUS_CHARS` (`220`), and `WAYMARK_HOOK_WHERE_CHARS` (`320`: one shared budget for the whole prompt's map lines, up to 3 per hit in map order as `where:` or `trap:` lines, a line is kept whole, retried without its role, or dropped, and a pointer or symbol is never cut; `0` turns them off), and `WAYMARK_HOOK_WHERE_ROLE_CHARS` (`90`: roles are cut at a word boundary to this length, `0` for pointer and symbol only). These tune the hook's suggestions. A keyword on more than the `WAYMARK_HOOK_MAX_DF` share of index lines (and on more than 3 lines) is common: a word-only hook match also needs at least one keyword that is not common. CLI lookup can qualify a result with one matching keyword.
+
+## Learning from long searches
+
+`learn_hook.py` runs on `PostToolUse` and `Stop`. It counts a prompt's searches (`Grep`, `Glob`, and shell commands such as `rg`, `grep` and `find`) and file reads up to the first edit of a repository file. Reading the wiki does not count; subagent searches do. At `Stop` it continues the turn once, with instructions to record what would have shortened the search, when all of these hold:
+
+- there were at least `WAYMARK_LEARN_MIN_CALLS` (default `6`) searches and reads, one of them a search;
+- the prompt opened a file that exists at `main_ref` and was not already raised in this session;
+- the session has had fewer than `WAYMARK_LEARN_MAX` (default `2`) such requests.
+
+It stays silent in plan mode, when `main_ref` does not resolve, and in `claude -p` and SDK sessions, where the extra turn would replace the answer. Those sessions are recognized by an environment variable Claude Code does not document, so set `WAYMARK_LEARN=0` in scripted runs and benchmarks. `WAYMARK_LEARN=1` forces the hook on, also over `"learn": false`.
+
+The counts live in a private per-user folder in the temporary directory: tool kind, file paths and prompt ID, never search terms, commands or file contents. A prompt's counts are deleted when it ends.
