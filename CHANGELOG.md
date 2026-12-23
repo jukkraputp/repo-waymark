@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0]
+
+The goal of this release is that an agent gets the right pointer for the fewest tokens. Output and roles are written for agents, not for reading.
+
+- The prompt hook now finds single "Where to look" bullets instead of pages. A bullet is ranked by its own symbol, role and file name, with its page's title and keywords as context, English word forms agree (`redirects`, `redirected`), and phrases in scripts without word spaces, such as Thai, match as written. It shows up to four bullets that answer the prompt, best first. Before, it matched index lines and printed a page's first three bullets whatever the question. See `scripts/mapsearch.py` and the README's retrieval benchmark.
+- Pointers are checked against the checkout before they are shown. One whose file Git records as renamed, or whose symbol now has a single definition elsewhere, is shown at its new place; in Python, one whose file only uses the symbol names the file that defines it; one that is not there says so and names the page to fix. Python definitions are read with `ast`, and those in JavaScript, TypeScript, Dart, Go, Rust, Java, Kotlin, Swift, C# and Lua by their nested blocks (`scripts/definitions.py`), always with their owner, so `Cart.total` is never taken for `Order.total`. What cannot be judged for certain is left as it is.
+- Audit `W9` reports a bullet whose symbol changed at `main_ref` since the bullet was written. Reword the bullet, or add ``Checked at `<sha>` `` to the map when it still holds.
+- The plugin records pointers by itself. Two new hooks count the searches and reads a prompt needed before its first edit; after a long search the Stop hook continues the turn once and asks Claude to check and add what was missing. No script edits the wiki: Claude does, with its ordinary file tools, so the permission mode applies and the change is left uncommitted for review. Silent in plan mode and headless runs, at most twice per session, and never twice for the same file. Turn it off with `"learn": false` or `WAYMARK_LEARN=0`; tune it with `WAYMARK_LEARN_MIN_CALLS` and `WAYMARK_LEARN_MAX`.
+- The plugin also runs `stop_check.py`, which until now had to be copied into each repository, and which now escapes page names in its message.
+- Added `map.py check`, which tests one proposed bullet against a page's map without writing, and the `/repo-waymark:learn` skill to record pointers on request.
+- Shorter hook output: no category, no keywords, no page line when its bullets are shown. The lines start with the pointer; `where:` is gone and `trap:` stays. `WAYMARK_HOOK_WHERE_CHARS` defaults to `480`.
+- Lookup prints only the bullets of a map that match the query, with the number left out; `--blocks all` prints whole maps.
+
 ## [0.1.9]
 
 - The `post_git.py` reminder and the workflow skill now say to commit a status edit with the work it describes and not to open a pull request or push a commit only to record a merge; `Merged` waits for the topic's next status change, and audit `W3` flags a stale `Merged: no`.

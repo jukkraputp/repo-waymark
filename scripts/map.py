@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Draft a "Where to look" map for a topic page. Prints text; never edits a file.
+"""Draft or check a "Where to look" map for a topic page. Prints text; never edits a file.
 
     python3 scripts/map.py template
     python3 scripts/map.py [--root DIR] suggest [--ref REF] [--max N] [--] TERM...
     python3 scripts/map.py [--root DIR] suggest [--ref REF] [--max N] --commit SHA [--commit SHA ...]
     python3 scripts/map.py [--root DIR] suggest [--max N] --branch REF
+    python3 scripts/map.py [--root DIR] check [--page PAGE.md] [--replace N] -- BULLET
 
 `template` prints a page skeleton (H1, About line, the map section) and the index line to add.
 `suggest` reads the selected Git root and prints draft bullets for a person to trim.
@@ -25,6 +26,12 @@ as `REF:path` pointers. Put `--` before TERMs that start with `-`.
 
 Without exactly one of TERMs, --commit or --branch, `suggest` is a usage error. Exit 0 with
 suggestions, 1 when nothing matches, 2 on usage, configuration or Git errors.
+
+`check` says whether one proposed BULLET would pass the audit at the end of PAGE's map, or in place of
+bullet N (without --page, in a new map). It applies the bullet to the page's text in memory and runs the
+audit's own map checks on it, then looks for the same pointer and symbol already in the map. Problems
+that other bullets already had are not reported. Exit 0 when it fits, 1 when it does not, 2 on usage,
+configuration or Git errors.
 """
 import argparse
 import os
@@ -248,6 +255,85 @@ def suggest(root, cfg, opts):
     return 0
 
 
+def place(text, bullet, replace=None):
+    """(page text with the bullet in its map, the bullet's 1-based position). Raises ValueError when the
+    position does not exist or the page's current map is malformed."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    section = maplib.parse_map(text)
+    if section is None:
+        if replace is not None:
+            raise ValueError("the page has no map yet, so there is nothing to replace")
+        return "\n".join(lines).rstrip("\n") + "\n\n%s\n%s\n\n%s\n" % (
+            maplib.MAP_MARKER, maplib.MAP_HEADING, bullet), 1
+    if not section.usable:
+        raise ValueError("fix the page's map first: " + "; ".join(section.issues))
+    size = len(section.entries)
+    if replace is not None:
+        if not 1 <= replace <= size:
+            raise ValueError("--replace must be 1 to %d" % size)
+        lines[section.entries[replace - 1].lineno - 1] = bullet
+        return "\n".join(lines), replace
+    lines.insert(section.entries[-1].lineno, bullet)
+    return "\n".join(lines), size + 1
+
+
+def _target(entry):
+    return entry.ref, posixpath.normpath(entry.path), entry.symbol or ""
+
+
+def check(root, cfg, opts):
+    bullet = opts.bullet.strip("\r\n")
+    if "\n" in bullet or "\r" in bullet:
+        print("a bullet is one line", file=sys.stderr)
+        return 2
+    text = "# New page\n"
+    if opts.page:
+        path = maplib._page_file(root, cfg, opts.page)
+        if path is None:
+            print("`%s` is not a topic page in %s" % (opts.page, cfg["wiki_dir"]), file=sys.stderr)
+            return 2
+        text = wl.read(path)
+    alone = maplib.parse_map(place("# New page\n", bullet)[0])
+    if not alone.usable:   # judge the bullet by itself first, so the message is about the bullet
+        for issue in alone.issues:
+            print("S18 " + issue.partition(": ")[2])
+        return 1
+    try:
+        placed, position = place(text, bullet, opts.replace)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    section = maplib.parse_map(placed)
+    if section.issues:
+        for issue in section.issues:
+            print("S18 " + issue + ("; use --replace N" if "(max " in issue else ""))
+        return 1
+    entry = section.entries[position - 1]
+    git = wl.Git(wl.git_root_for(root))
+    if not git.ok:
+        print("map.py check needs a Git checkout", file=sys.stderr)
+        return 2
+    single = maplib.MapSection()
+    single.entries = [entry]
+    problems = ["%s %s" % found for found in maplib.audit_section(single, git, cfg["main_ref"])]
+    if in_wiki(posixpath.normpath(entry.path), cfg):
+        problems.append("WIKI the pointer is a wiki page; a map points into the code")
+    for i, other in enumerate(section.entries, 1):
+        if i != position and _target(other) == _target(entry):
+            problems.append("DUPLICATE same pointer and symbol as bullet %d" % i)
+    if problems:
+        print("\n".join(problems))
+        return 1
+    where = opts.page or "a new page"
+    print("OK bullet %d of %d in %s" % (position, len(section.entries), where))
+    for name in (os.path.basename(p) for p in wl.page_files(root, cfg)):
+        if name != opts.page:
+            other = maplib.map_for_page(root, cfg, name)
+            if other and any(_target(e) == _target(entry) for e in other.entries):
+                print("note: %s already has this pointer" % name)
+    return 0
+
+
 def _nonempty(value):
     if not value:
         raise argparse.ArgumentTypeError("the value must not be empty")
@@ -275,18 +361,23 @@ def main(argv):
     sg.add_argument("--commit", action="append", metavar="SHA", type=_nonempty)
     sg.add_argument("--max", type=int, default=8)
     sg.add_argument("terms", nargs="*", metavar="TERM")
+    ck = sub.add_parser("check", help="test one proposed bullet against a page's map")
+    ck.add_argument("--page", type=_nonempty, metavar="PAGE.md")
+    ck.add_argument("--replace", type=int, metavar="N")
+    ck.add_argument("bullet", type=_nonempty, metavar="BULLET")
     opts = parser.parse_args(args + tail)
     if opts.cmd == "template":
         sys.stdout.write(TEMPLATE)
         return 0
-    if not 1 <= opts.max <= maplib.MAX_ENTRIES:
-        parser.error("--max must be 1 to %d" % maplib.MAX_ENTRIES)
-    if any(not t for t in opts.terms):
-        parser.error("a TERM must not be empty")
-    if sum([bool(opts.terms), bool(opts.commit), bool(opts.branch)]) != 1:
-        parser.error("give TERMs, --commit SHA, or --branch REF (exactly one)")
-    if opts.branch and opts.ref:
-        parser.error("--ref does not apply to --branch")
+    if opts.cmd == "suggest":
+        if not 1 <= opts.max <= maplib.MAX_ENTRIES:
+            parser.error("--max must be 1 to %d" % maplib.MAX_ENTRIES)
+        if any(not t for t in opts.terms):
+            parser.error("a TERM must not be empty")
+        if sum([bool(opts.terms), bool(opts.commit), bool(opts.branch)]) != 1:
+            parser.error("give TERMs, --commit SHA, or --branch REF (exactly one)")
+        if opts.branch and opts.ref:
+            parser.error("--ref does not apply to --branch")
     try:
         try:
             root = wl.find_root(explicit_root)
@@ -299,7 +390,7 @@ def main(argv):
         print(exc, file=sys.stderr)
         return 2
     try:
-        return suggest(root, cfg, opts)
+        return check(root, cfg, opts) if opts.cmd == "check" else suggest(root, cfg, opts)
     except (GitFailure, wl.GitUnavailable) as exc:
         print(exc, file=sys.stderr)
         return 2

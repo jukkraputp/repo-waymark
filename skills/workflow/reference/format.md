@@ -36,7 +36,7 @@ After editing the source, run `status.py sync` on the page to regenerate the cat
 
 ## Where to look map (optional)
 
-Any topic page, with or without a status block, may end with a short map of pointers into the code. A person writes it; no tool edits it. On a status page the map goes after `<!-- history -->`, because the status block ends there.
+Any topic page, with or without a status block, may end with a short map of pointers into the code. No script edits it: a person writes it, or Claude does with its file tools after a long search (see [learning](config.md#learning-from-long-searches)), for a person to review in the diff. On a status page the map goes after `<!-- history -->`, because the status block ends there.
 
 ```markdown
 <!-- wiki-map v1 -->
@@ -47,4 +47,8 @@ Any topic page, with or without a status block, may end with a short map of poin
 - `feature/x:lib/new.dart` — unmerged change, on its branch only
 ```
 
-Rules: `<!-- wiki-map v1 -->` is followed by the heading `## Where to look`; one map per page; 1 to 12 bullets, each starting with a backticked pointer, an optional backticked symbol, and ` — ` plus a role. Use `- ` at the start of the line for every bullet (`*`, `+`, numbered, indented and `-` plus a tab items are `S18`); the heading may be indented up to three spaces. Prefix `Trap: ` for a file that looks right but is wrong. A pointer is a path relative to the project, resolved at `main_ref`; write `ref:path` for a file that exists only on another branch. Name a symbol instead of a line number. Audit checks the map with `S18`, `W7` and `W8`. Lookup prints it, and the prompt hook adds up to three `where:` or `trap:` lines in map order, so put the most important bullets first. Keep each role under about 90 characters: the hook shortens longer ones at a word boundary and drops the role when the line would not fit its shared budget. `python3 scripts/map.py template` prints a skeleton and `map.py suggest TERM...` drafts bullets from the files that commits mentioning the term touched.
+Rules: `<!-- wiki-map v1 -->` is followed by the heading `## Where to look`; one map per page; 1 to 12 bullets, each starting with a backticked pointer, an optional backticked symbol, and ` — ` plus a role. Use `- ` at the start of the line for every bullet (`*`, `+`, numbered, indented and `-` plus a tab items are `S18`); the heading may be indented up to three spaces. Prefix `Trap: ` for a file that looks right but is wrong. A pointer is a path relative to the project, resolved at `main_ref`; write `ref:path` for a file that exists only on another branch. Name a symbol instead of a line number. Audit checks the map with `S18`, `W7`, `W8` and `W9`.
+
+The map is written for agents. The prompt hook ranks every bullet in the wiki against the prompt by its symbol, role and file name, and shows up to four, so the order of bullets does not matter and the words do. Write the role as search words rather than prose: what the code does, then the words people ask with, in any language. The hook shows the first 90 characters; the rest is still searched. Name a symbol whenever there is one: it lets the hook follow code that moves and lets `W9` notice code that changes. When code changed but a bullet still holds, put ``Checked at `<sha>` `` on its own line under the heading.
+
+`python3 scripts/map.py template` prints a skeleton, `map.py suggest TERM...` drafts bullets from the files that commits mentioning the term touched, and `map.py check --page PAGE.md -- BULLET` tests one bullet before you add it.

@@ -133,9 +133,8 @@ def build_reason(blocks, skipped, root, wiki_rel):
     detail = "\n".join(blocks).strip()
     if len(detail) > MAX_DETAIL:
         detail = detail[:MAX_DETAIL - 1] + "…"
-    # Wiki text is untrusted: keep it from imitating harness tags.
-    detail = detail.replace("<", "&lt;").replace(">", "&gt;")
-    return " ".join(parts) + "\n" + detail
+    # Page names, the wiki directory and wiki text are untrusted: keep them from imitating harness tags.
+    return (" ".join(parts) + "\n" + detail).replace("<", "&lt;").replace(">", "&gt;")
 
 
 def main():

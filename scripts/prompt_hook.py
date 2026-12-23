@@ -5,16 +5,18 @@ Reads a JSON prompt from stdin or a test prompt from argv. Exact identifiers
 can match on their own. Unmatched strong identifiers other than issue keys
 can find topic pages by body search. Generic word matches need two distinct
 keywords by default, at least one of them on no more than 3% of index lines.
-Nothing is printed unless a match qualifies.
+"Where to look" bullets are ranked one by one (see mapsearch.py) and checked
+against the checkout before they are shown. The output is written for an agent:
+as few tokens as carry the pointer. Nothing is printed unless a match qualifies.
 """
 import json
 import os
 import sys
-from itertools import chain
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import maplib
+    import mapsearch
     import wikilib as wl
 except Exception:  # a broken helper must never break a prompt
     wl = None
@@ -24,6 +26,7 @@ OUTPUT_CHARS = 8000
 OPENING = "<wiki-index-matches>"
 CLOSING = "</wiki-index-matches>"
 HEADER = "Wiki pages matching this prompt. Open one before acting; check Git for anything newer."
+POINTER_HEADER = "Where to look:"
 # Status fields with these values carry no information in a preview.
 EMPTY_STATUS_VALUES = ("unknown", "n/a", "none")
 # Claude Code also fires UserPromptSubmit for turns it starts itself and passes harness text as the
@@ -88,19 +91,20 @@ def _compact_status(date, head, summary):
 def _show(e, page, root, cfg, entry_chars, status_chars):
     path = wl.wiki_path(root, e.page or "", cfg)
     if page and page.status_error:
-        text = "(%s) [%s](%s) — %s" % (e.cat, e.title, path, page.status_error)
+        text = "[%s](%s) — %s" % (e.title, path, page.status_error)
     elif st := _block_status(page):
-        text = "(%s) [%s](%s) — %s" % (e.cat, e.title, path, _compact_status(*st))
+        text = "[%s](%s) — %s" % (e.title, path, _compact_status(*st))
     elif e.is_status:
-        text = "(%s) [%s](%s) — status unavailable" % (e.cat, e.title, path)
+        text = "[%s](%s) — status unavailable" % (e.title, path)
     else:
         im = wl.INDEX_LINE.match(e.line)
         entry = "[%s](%s)%s" % (e.title, path, e.line[im.end():]) if im else e.line[2:]
-        return _cap(_escape_markup("(%s) %s" % (e.cat, entry.strip())), entry_chars)
+        # Keywords exist to be matched; the reader has no use for them.
+        return _cap(_escape_markup(entry.partition(" · Keywords:")[0].strip()), entry_chars)
     return _cap(_escape_markup(text), status_chars)
 
 
-MAX_WHERE_PER_HIT = 3
+MAX_POINTERS = 4
 
 
 def _trim_role(role, limit):
@@ -115,24 +119,45 @@ def _trim_role(role, limit):
     return chunk.rstrip(" ,;:-—") + "…"
 
 
-def _where_lines(root, cfg, page, role_chars):
-    """For up to MAX_WHERE_PER_HIT entries of the page's valid map, in map order, the escaped
-    candidate lines to try in order: the pointer and symbol with the trimmed role, then without the
-    role. A pointer or symbol is never cut."""
-    if not page:
-        return []
-    section = maplib.map_for_page(root, cfg, page)
-    if section is None:
-        return []
+def _pointer_lines(root, cfg, prompt, role_chars):
+    """[(page, lines)] for each bullet that answers the prompt, best first; `lines` are the escaped lines to
+    try in order, with the trimmed role and then without. A pointer or symbol is never cut.
+
+    A pointer that no longer holds is corrected when the code certainly moved, and otherwise says so, with
+    the page to fix: a dead pointer costs more than no pointer."""
+    resolver = maplib.Resolver(wl.git_root_for(root), wl.wiki_dir(root, cfg), cfg["main_ref"])
+    resolved = {}
+
+    def usable(b):
+        entry = b.entry
+        if entry.trap and resolver.file(entry.path) is None:
+            return False   # a misleading file that is not here cannot mislead
+        try:
+            found = resolver.resolve(entry)
+        except (wl.GitUnavailable, OSError):
+            found = "ok", entry.pointer
+        resolved[id(b)] = found
+        return not entry.trap or found[0] in ("ok", "elsewhere")
+
     out = []
-    for e in section.entries[:MAX_WHERE_PER_HIT]:
-        if e.trap:
-            bare = "  trap: `%s`" % e.pointer
-        else:
-            bare = "  where: `%s`%s" % (e.pointer, " `%s`" % e.symbol if e.symbol else "")
-        role = _trim_role(e.role, role_chars)
-        candidates = [bare + " — " + role, bare] if role else [bare]
-        out.append([_escape_markup(c) for c in candidates])
+    for b in mapsearch.search(mapsearch.load(root, cfg), prompt, MAX_POINTERS, usable):
+        entry = b.entry
+        state, pointer = resolved[id(b)]
+        page = wl.wiki_path(root, b.page, cfg)
+        symbol = " `%s`" % entry.symbol if entry.symbol else ""
+        note = ""
+        if state == "moved":
+            note = " (was `%s`; fix %s)" % (entry.path, page)
+        elif state == "elsewhere":
+            pointer, note = entry.path, "" if entry.trap else " (defined in `%s`)" % pointer
+        elif state == "symbol":
+            symbol, note = "", " (no `%s` there now; fix %s)" % (entry.symbol, page)
+        elif state == "gone":
+            note = " (not here now; fix %s)" % page
+        bare = "%s`%s`%s" % ("trap: " if entry.trap else "", pointer, symbol)
+        role = _trim_role(entry.role, role_chars)
+        lines = [bare + " — " + role + note, bare + note] if role else [bare + note]
+        out.append((b.page, [_escape_markup(line) for line in lines]))
     return out
 
 
@@ -188,6 +213,24 @@ def main():
             entries, raw, mode="hook", min_keywords=_env_int("MIN_KEYWORDS", 2),
             max_df_share=_env_share("MAX_DF", 0.03),
         )
+        where_left = _env_int("WHERE_CHARS", 480)
+        pointed = set()
+        budget = OUTPUT_CHARS - len(CLOSING) - 1
+        prefix = empty = OPENING + "\n"
+        for page, candidates in _pointer_lines(root, cfg, raw, _env_int("WHERE_ROLE_CHARS", 90)) if where_left else ():
+            head = POINTER_HEADER + "\n" if prefix == empty else ""
+            for line in candidates:   # each whole or not at all: a pointer is never cut
+                cost = len(line) + 1
+                if cost <= where_left and len(prefix) + len(head) + cost <= budget:
+                    where_left -= cost
+                    prefix += head + line + "\n"
+                    pointed.add(page)
+                    break
+        # A page that is only a map has nothing to offer beyond its bullets, which were just searched. An
+        # exact identifier, such as an issue key, is still worth the page when no bullet of it is shown.
+        if _env_int("WHERE_CHARS", 480):
+            hits[:] = [h for h in hits if h.entry.is_status or (h.idents and h.entry.page not in pointed)
+                       or not maplib.is_only_map(root, cfg, h.entry.page)]
         shown = hits[:_env_int("MAX_HITS", 3)]
         entry_chars = _env_int("ENTRY_CHARS", 160)
         status_chars = _env_int("STATUS_CHARS", 220)
@@ -196,7 +239,7 @@ def main():
         body_idents = [t for t in idents
                        if wl.strong_shape(t) and not wl.is_issue_key(t) and not hits.ident_df.get(t)]
         if body_idents and len(raw) <= 4096:
-            seen = {h.entry.page for h in shown}
+            seen = {h.entry.page for h in shown} | pointed
             title_of = {}
             for e in entries:
                 if e.page and e.page not in title_of:
@@ -227,37 +270,17 @@ def main():
                         break
                 if len(body_lines) >= MAX_BODY:
                     break
-        if not shown and not body_lines:
-            return 0
-        out = [OPENING, HEADER]
-        budget = OUTPUT_CHARS - len(CLOSING) - 1
-        prefix = _cap("\n".join(out), budget - 1) + "\n"
-        where_left = _env_int("WHERE_CHARS", 320)
-        role_chars = _env_int("WHERE_ROLE_CHARS", 90)
-
-        def previews():
-            for h in shown:
-                yield "- " + _show(h.entry, status_page(h.entry.page), root, cfg, entry_chars, status_chars), False
-                if where_left > 0:
-                    for candidates in _where_lines(root, cfg, h.entry.page, role_chars):
-                        yield candidates, True
-
-        for line, optional in chain(previews(), ((b, False) for b in body_lines)):
+        pages = ["- " + _show(h.entry, status_page(h.entry.page), root, cfg, entry_chars, status_chars)
+                 for h in shown] + body_lines
+        if pages:
+            prefix += _cap(HEADER, budget - len(prefix) - 1) + "\n"
+        for line in pages:
             remaining = budget - len(prefix) - 1
             if remaining <= 0:
                 break
-            if optional:
-                # `line` is a list of candidates, longest first. Try each whole (never cut); one that
-                # misses the shared where budget or the output budget falls back to the next, and an
-                # entry with no fitting candidate is dropped.
-                for candidate in line:
-                    cost = len(candidate) + 1   # the line and its newline
-                    if cost <= where_left and len(candidate) <= remaining:
-                        where_left -= cost
-                        prefix += candidate + "\n"
-                        break
-                continue
             prefix += _cap(line, remaining) + "\n"
+        if prefix == empty:
+            return 0
         print(prefix + CLOSING)
     except Exception:
         return 0
