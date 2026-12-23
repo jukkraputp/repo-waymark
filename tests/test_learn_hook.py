@@ -19,7 +19,8 @@ class ClassifyCommand(unittest.TestCase):
         cases = {
             "rg timeout src": "s", "git grep -n x": "s", "cd a && grep -rn x .": "s", "find . -name x": "s",
             "sed -n 1,40p src/a.py": "r", "cat src/a.py | head": "r", "cat a.py; rg x": "s",
-            "npm test | grep FAIL": None, "sed -i s/a/b/ a.py": None, "git status": None, "ls": None,
+            "cat > a.py <<'X'\nx\nX": None, "cat a.py >> b.py": None, "cat a.py 2>/dev/null": "r",
+            "head a.py > /dev/null": "r", "npm test | grep FAIL": None, "sed -i s/a/b/ a.py": None, "git status": None, "ls": None,
             "python3 - <<'X'\ngrep x\nX": None, "": None,
         }
         for command, kind in cases.items():
@@ -95,6 +96,58 @@ class LearnHook(unittest.TestCase):
         for _ in range(8):
             self.read("answer.py")
         self.assertIsNone(self.stop())
+
+    def test_reads_outside_the_repository_do_not_count(self):
+        for i in range(6):
+            path = Path(self.tmp) / ("other%d.txt" % i)
+            path.write_text("x", encoding="utf-8")
+            self.tool("Read", file_path=str(path))
+        self.search(1)
+        self.read("answer.py")
+        self.assertIsNone(self.stop())
+
+    def test_reading_on_in_an_open_file_does_not_count(self):
+        self.search(1)
+        for offset in range(6):
+            self.read("answer.py", offset=offset)
+        self.assertIsNone(self.stop())
+
+    def test_searching_the_wiki_does_not_count(self):
+        for _ in range(6):
+            self.tool("Grep", pattern="x", path=os.path.join(self.root, ".claude/memory"))
+        self.read("answer.py")
+        self.assertIsNone(self.stop())
+
+    def test_searching_a_code_folder_counts_without_offering_the_folder(self):
+        self.search(6, path=os.path.join(self.root, "src"))
+        self.read("answer.py")
+        self.assertIn("in no map: `src/answer.py`\n", self.stop())
+
+    def test_heredoc_writes_do_not_count(self):
+        self.search(1)
+        for name in ("answer.py", "wrong.py") * 3:
+            self.tool("Bash", command="cat > src/%s <<'EOF'\nx\nEOF" % name)
+        self.assertIsNone(self.stop())
+
+    def test_a_question_to_the_user_is_left_alone(self):
+        for text in ("Which client?", "**Which client?**\n", "ใช้ตัวไหน？"):
+            with self.subTest(text=text):
+                self.search(6)
+                self.read("answer.py")
+                self.assertIsNone(self.stop(last_assistant_message=text))
+        self.search(6)
+        self.read("answer.py")
+        self.assertIsNotNone(self.stop(last_assistant_message="It is 17 seconds."))
+
+    def test_wiki_with_a_separate_checkout(self):
+        wiki_root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wiki_root)
+        shutil.copytree(os.path.join(self.root, ".claude"), os.path.join(wiki_root, ".claude"))
+        shutil.copy(os.path.join(self.root, ".repo-waymark.json"), wiki_root)
+        self.search(6)
+        self.read("answer.py")
+        reason = self.stop(env={"WAYMARK_ROOT": wiki_root, "WAYMARK_GIT_ROOT": self.root})
+        self.assertIn("`src/answer.py`", reason)
 
     def test_only_work_before_the_first_edit_counts(self):
         self.search(2)

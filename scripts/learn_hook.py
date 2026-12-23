@@ -13,12 +13,13 @@ Registered for two events and dispatched on `hook_event_name`:
   the user's permission mode still applies and the change shows up in `git diff`.
 
 This script never edits the wiki. It stays silent without a wiki, in plan mode, when already
-continuing from a Stop hook, in headless runs (where the extra turn would replace the answer),
+continuing from a Stop hook, when the answer ends with a question to the user, in headless runs (where the extra turn would replace the answer),
 after WAYMARK_LEARN_MAX requests in a session, and on any error. Turn it off with `"learn": false`
 in `.repo-waymark.json` or WAYMARK_LEARN=0; WAYMARK_LEARN=1 forces it on. Always exits 0.
 """
 import json
 import os
+import posixpath
 import re
 import sys
 
@@ -30,6 +31,7 @@ TOOL_KINDS = {"Grep": SEARCH, "Glob": SEARCH, "Read": READ, "Edit": EDIT, "Multi
 SEARCH_COMMANDS = {"rg", "grep", "egrep", "fgrep", "find", "fd", "ag", "ack"}
 READ_COMMANDS = {"cat", "head", "tail", "sed", "less", "bat", "nl"}
 STATEMENTS = re.compile(r"&&|\|\||[;\n]")
+WRITES = re.compile(r"(?<![0-9&>])>{1,2}(?!\s*/dev/null|&)")
 MAX_COMMAND = 4000
 MAX_STATE_BYTES = 1000000
 STATE_AGE_S = 7 * 86400
@@ -88,7 +90,8 @@ def classify_command(command):
     """(kind, words that may be paths) of a shell command that searches or prints files, or None.
 
     Only the first command of a pipeline counts, so `npm test | grep FAIL` is not a search. Text
-    from a heredoc on is ignored. Quoting is not parsed: a word is only kept if it names a file."""
+    from a heredoc on is ignored, and `cat > file` is a write. Quoting is not parsed: a word is only
+    kept if it names a file."""
     kind, words = None, []
     for statement in STATEMENTS.split(command[:MAX_COMMAND].partition("<<")[0]):
         parts = statement.partition("|")[0].split()
@@ -97,7 +100,8 @@ def classify_command(command):
         program = os.path.basename(parts[0])
         if program in SEARCH_COMMANDS or parts[:2] == ["git", "grep"]:
             kind = SEARCH
-        elif program in READ_COMMANDS and not (program == "sed" and any(p.startswith(("-i", "--in-place")) for p in parts)):
+        elif program in READ_COMMANDS and not WRITES.search(statement) and not (
+                program == "sed" and any(p.startswith(("-i", "--in-place")) for p in parts)):
             kind = kind or READ
             words += [p.strip("'\"") for p in parts[1:] if not p.startswith(("-", ">"))]
     return (kind, words) if kind else None
@@ -116,8 +120,8 @@ def count(payload):
         paths = [p for p in (os.path.join(cwd, w) for w in words[:20]) if os.path.isfile(p)]
     elif tool in TOOL_KINDS:
         kind = TOOL_KINDS[tool]
-        path = given.get("file_path") or given.get("notebook_path")
-        paths = [os.path.join(cwd, path)] if kind != SEARCH and isinstance(path, str) else []
+        path = given.get("path") if kind == SEARCH else given.get("file_path") or given.get("notebook_path")
+        paths = [os.path.join(cwd, path)] if isinstance(path, str) and path else []
     else:
         return
     state = state_path(payload.get("session_id"), ".jsonl")
@@ -154,26 +158,31 @@ def relative(path, root):
     return None if rel == ".." or rel.startswith("../") or os.path.isabs(rel) else rel
 
 
-def survey(events, root, wiki_rel):
+def survey(events, code_root, wiki):
     """(searches and reads before the first edit, searches among them, repository files opened).
 
-    Files run from the likeliest answer down: edited files first, then reads, latest first."""
-    wiki = wiki_rel.replace(os.sep, "/").strip("/") + "/"
+    `wiki` is the wiki's directory: reading or searching it, or anything outside `code_root`, is not
+    searching the code, and neither is reading on in a file that is already open. Files run from the
+    likeliest answer down: edited files first, then reads, latest first."""
     effort = searches = 0
     edited, read, seen_edit = [], [], False
     for event in events:
-        rels = [r for r in (relative(p, root) for p in event.get("f", [])) if r]
-        code = [r for r in rels if not r.startswith(wiki)]
-        if event.get("k") == EDIT:
+        kind, paths = event.get("k"), event.get("f", [])
+        code = [r for r in (relative(p, code_root) for p in paths if relative(p, wiki) is None) if r]
+        if kind == EDIT:
             seen_edit = seen_edit or bool(code)
             edited += code
             continue
-        if rels and not code:
-            continue   # reading the wiki is not searching the code
+        if kind == SEARCH:
+            if paths and not code:
+                continue
+            code = [r for r in code if os.path.isfile(os.path.join(code_root, r))]
+        elif not set(code) - set(read):
+            continue
         read += code
         if not seen_edit:
             effort += 1
-            searches += event.get("k") == SEARCH
+            searches += kind == SEARCH
     return effort, searches, list(dict.fromkeys(edited + read[::-1]))
 
 
@@ -237,6 +246,8 @@ def decide(payload):
     drop_stale(os.path.dirname(state), time.time())
     if payload.get("stop_hook_active") or payload.get("permission_mode") == "plan":
         return None
+    if str(payload.get("last_assistant_message") or "").rstrip(" \n*_`\"')").endswith(("?", "？")):
+        return None   # the user has a question to answer; do not bury it
     if len(events) < env_int("MIN_CALLS", 6):
         return None
     sys.path.insert(0, HERE)
@@ -246,7 +257,8 @@ def decide(payload):
     cfg = wl.config_for(root)
     if not enabled(cfg):
         return None
-    effort, searches, files = survey(events, root, cfg["wiki_dir"])
+    code_root = wl.git_root_for(root)
+    effort, searches, files = survey(events, code_root, wl.wiki_dir(root, cfg))
     if effort < env_int("MIN_CALLS", 6) or not searches or not files:
         return None
 
@@ -260,7 +272,7 @@ def decide(payload):
     if asked >= env_int("MAX", 2):
         return None
 
-    git = wl.Git(wl.git_root_for(root))
+    git = wl.Git(code_root)
     commit = git.commit(cfg["main_ref"]) if git.ok else None
     if commit is None:
         return None   # nothing could be checked, so nothing should be recorded
@@ -269,7 +281,7 @@ def decide(payload):
         section = maplib.usable_map(path)
         for entry in section.entries if section else ():
             if entry.ref is None:
-                pages.setdefault(entry.path, os.path.basename(path))
+                pages.setdefault(posixpath.normpath(entry.path), os.path.basename(path))
     unmapped, mapped = [], []
     for rel in [f for f in files if f not in offered and "`" not in f and "\n" not in f][:40]:
         if rel in pages:

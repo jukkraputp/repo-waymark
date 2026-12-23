@@ -43,12 +43,12 @@ The prompt hook supports `WAYMARK_HOOK_MIN_KEYWORDS` (default `2`), `WAYMARK_HOO
 
 ## Learning from long searches
 
-`learn_hook.py` runs on `PostToolUse` and `Stop`. It counts a prompt's searches (`Grep`, `Glob`, and shell commands such as `rg`, `grep` and `find`) and file reads up to the first edit of a repository file. Reading the wiki does not count; subagent searches do. At `Stop` it continues the turn once, with instructions to record what would have shortened the search, when all of these hold:
+`learn_hook.py` runs on `PostToolUse` and `Stop`. It counts a prompt's searches (`Grep`, `Glob`, and shell commands such as `rg`, `grep` and `find`) and file reads up to the first edit of a repository file. Reading or searching the wiki, files outside the repository, and reading on in a file already open do not count; subagent searches do. At `Stop` it continues the turn once, with instructions to record what would have shortened the search, when all of these hold:
 
 - there were at least `WAYMARK_LEARN_MIN_CALLS` (default `6`) searches and reads, one of them a search;
 - the prompt opened a file that exists at `main_ref` and was not already raised in this session;
 - the session has had fewer than `WAYMARK_LEARN_MAX` (default `2`) such requests.
 
-It stays silent in plan mode, when `main_ref` does not resolve, and in `claude -p` and SDK sessions, where the extra turn would replace the answer. Those sessions are recognized by an environment variable Claude Code does not document, so set `WAYMARK_LEARN=0` in scripted runs and benchmarks. `WAYMARK_LEARN=1` forces the hook on, also over `"learn": false`.
+It stays silent in plan mode, when the answer ends with a question to the user, when `main_ref` does not resolve, and in `claude -p` and SDK sessions, where the extra turn would replace the answer. Those sessions are recognized by an environment variable Claude Code does not document, so set `WAYMARK_LEARN=0` in scripted runs and benchmarks. `WAYMARK_LEARN=1` forces the hook on, also over `"learn": false`.
 
 The counts live in a private per-user folder in the temporary directory: tool kind, file paths and prompt ID, never search terms, commands or file contents. A prompt's counts are deleted when it ends.
