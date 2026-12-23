@@ -35,7 +35,9 @@ MIN_PHRASE = 4            # shortest phrase that can equal a phrase of the promp
 MIN_INSIDE = 7           # shortest phrase that counts when one merely contains the other
 # Polite and asking words around what a Thai prompt is about. Words that say what to do stay: adding a
 # product is not deleting one.
-_THAI_BEFORE = ("ช่วย", "รบกวน", "อยากให้", "อยาก", "ตอนนี้", "ดู", "แก้")
+_THAI_BEFORE = ("ช่วย", "รบกวน", "อยากให้", "อยาก", "ตอนนี้")
+_THAI_DO = ("ดู", "แก้")   # these say what to do, so a phrase without them is a weaker one
+WEAKER = 0.75
 _THAI_AFTER = ("ครับ", "คับ", "ค่ะ", "คะ", "นะ", "จ้า", "หน่อย", "ด้วย", "ไหม", "มั้ย", "เลย", "ยังไง", "อย่างไร", "ตรงไหน", "ที่ไหน", "ทำ", "ให้")
 # Talk about the repository itself. The words count only for bullets that use the same phrase.
 _WORKFLOW = re.compile(r"\bpull\s+requests?\b|\bmerge\s+requests?\b(?!\s+(?!from\b|for\b|by\b|to\b|and\b|is\b|on\b|in\b|with\b|that\b"
@@ -70,10 +72,10 @@ def terms(text):
 
 
 def foreign(text):
-    """Phrases in scripts outside the Latin range, such as Thai, which put no spaces between words: each run
-    of letters and their marks, as written and without the polite words around it."""
+    """{phrase: weight} for scripts outside the Latin range, such as Thai, which put no spaces between words:
+    each run of letters and their marks, as written and without the polite words around it."""
     if text.isascii():
-        return set()
+        return {}
     runs, run = set(), []
     for char in text[:MAX_FOREIGN_CHARS] + " ":
         if char > "\u024f" and unicodedata.category(char)[0] in "LM":
@@ -81,21 +83,27 @@ def foreign(text):
         elif run:
             runs.add("".join(run))
             run = []
-    for full in list(runs):
-        short, last = full, None
+    out = dict.fromkeys(runs, 1.0)
+    for full in runs:
+        short, last, weight = full, None, 1.0
         while short != last:
             last = short
             for word in _THAI_BEFORE:
                 rest = short[len(word):]
                 if short.startswith(word) and rest and unicodedata.category(rest[0])[0] == "L":   # not mid-letter
                     short = rest
+            for word in _THAI_DO:
+                rest = short[len(word):]
+                if short.startswith(word) and len(rest) >= MIN_PHRASE and unicodedata.category(rest[0])[0] == "L":
+                    out[short] = max(weight, out.get(short, 0))
+                    short, weight = rest, WEAKER
             for word in _THAI_AFTER:
                 if short.endswith(word):
                     short = short[:-len(word)]
         if len(short) < MIN_PHRASE:
-            runs.discard(full)   # nothing but politeness
-        runs.add(short)
-    return {p for p in runs if len(p) >= MIN_PHRASE}
+            out.pop(full, None)   # nothing but politeness
+        out[short] = max(weight, out.get(short, 0))
+    return {p: w for p, w in out.items() if len(p) >= MIN_PHRASE}
 
 
 def exact_names(text, symbol=False):
@@ -119,8 +127,18 @@ def _same_name(asked, known):
     return a[-size:] == b[-size:] and (size > 1 or shaped)
 
 
+def _typed_names(text):
+    """Qualified names whose owners are all types, such as `Cart.total`: `cart.total` may be any variable."""
+    out = []
+    for token in _IDENT.findall(text):
+        parts = re.split(r"\.|::|#", token)
+        if len(parts) > 1 and all(p[0].isupper() for p in parts[:-1]):
+            out.append((tuple(p.lower() for p in parts), True))
+    return out
+
+
 class Bullet(object):
-    __slots__ = ("page", "entry", "weights", "own", "names", "phrases", "page_phrases", "file", "text",
+    __slots__ = ("page", "entry", "weights", "own", "names", "phrases", "page_phrases", "file", "text", "typed",
                  "score")
 
     def __init__(self, page, entry, page_terms, page_phrases):
@@ -136,6 +154,7 @@ class Bullet(object):
         self.own = frozenset(own)
         self.file = posixpath.basename(entry.path).lower()
         self.names = exact_names(symbol, symbol=True) | exact_names(entry.role)
+        self.typed = _typed_names(symbol)
         self.phrases, self.page_phrases = foreign(entry.role), page_phrases
         self.text = (symbol + " " + entry.role).lower()
 
@@ -170,15 +189,15 @@ def load(root, cfg):
 
 
 def _said(phrases, asked):
-    """How well a phrase of the prompt answers to one of the bullet's: 2 when equal, less when one is only
-    part of the other, 0 for a fragment too short to tell anything."""
+    """How well a phrase of the prompt answers to one of the bullet's: 2 when equal, less without the
+    word that says what to do or when one is only part of the other, 0 for a fragment too short to tell anything."""
     best = 0.0
-    for p in phrases:
-        for q in asked:
+    for p, p_weight in phrases.items():
+        for q, q_weight in asked.items():
             short, long = sorted((p, q), key=len)
             if p == q:
-                return 2.0
-            if len(short) >= MIN_INSIDE + (q == short) and short in long:   # part of a role says less than a whole one
+                best = max(best, 2.0 * min(p_weight, q_weight))
+            elif len(short) >= MIN_INSIDE + (q == short) and short in long:   # part of a role says less than a whole one
                 best = max(best, 1.0 + len(short) / len(long) / 2)
     return best
 
@@ -194,6 +213,7 @@ def search(bullets, prompt, limit, usable=None):
     talk = [m[0].lower() for m in _WORKFLOW.finditer(prompt)]
     about_repo = wanted - terms(_WORKFLOW.sub(" ", prompt)) if talk else set()
     names = exact_names(prompt, symbol=True)
+    typed = _typed_names(prompt)
     phrases = foreign(prompt)
     files = set(re.findall(r"[\w-]+\.[a-z]{1,5}\b", prompt.lower()))
     if not bullets or limit <= 0 or len(prompt) > 200000:
@@ -227,6 +247,8 @@ def search(bullets, prompt, limit, usable=None):
                 matched += 1
                 own += best[1] in b.own
         exact = sum(1 for n in names if any(_same_name(n, known) for known in b.names))
+        if not exact and any(a[0][-1] == k[0][-1] for a in typed for k in b.typed):
+            continue   # the prompt names the same member of another type
         said = _said(b.phrases, phrases)
         score = (score / unit + 1.5 * exact + said + PAGE * bool(_said(b.page_phrases, phrases))
                  + (1.0 if b.file in files else 0))

@@ -13,7 +13,7 @@ The clone is only read: the benchmark wiki lives in a temporary directory. Runs 
 - everyday prompts that must print nothing.
 
 Prints pointers shown, right pointer first, tokens (characters / 4) and false alarms. A trap, or a pointer
-the hook marks as gone, does not count as right. `--hook` compares
+the hook marks as not there, does not count as right. `--hook` compares
 another version of the hook.
 """
 import argparse
@@ -31,7 +31,7 @@ import retrieval_data as data
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = "src/requests/"
 POINTER = re.compile(r"`(?:[^`]*/)?([^/`]+)`(?: `([^`]+)`)?")
-UNUSABLE = re.compile(r"\((?:gone|no `[^`]*` there now); fix ")
+UNUSABLE = re.compile(r"\((?:gone|not here now|no `[^`]*` there now); fix ")
 UNINFORMATIVE = re.compile(r"(?i)(v?\d|bump|release|merge|revert|update (version|copyright)|pep8|flake|style|typo)")
 
 

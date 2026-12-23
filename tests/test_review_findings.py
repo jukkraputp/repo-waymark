@@ -333,7 +333,7 @@ class Rest(Repo):
         self.addCleanup(sys.path.remove, str(SCRIPTS.parent / "benchmarks"))
         import retrieval
         out = ("trap: `src/requests/adapters.py` `HTTPAdapter.get_connection` — old\n"
-               "`src/requests/adapters.py` `HTTPAdapter.close` — x (gone; fix t.md)\n"
+               "`src/requests/adapters.py` `HTTPAdapter.close` — x (not here now; fix t.md)\n"
                "`src/requests/adapters.py` `HTTPAdapter.send` — x\n")
         self.assertEqual(retrieval.shown(out), ["adapters.py HTTPAdapter.send"])
         self.assertTrue(retrieval.answers_match("adapters.py HTTPAdapter.send", ["adapters.py send"]))

@@ -12,12 +12,12 @@ import maplib
 import mapsearch
 import prompt_hook
 import wikilib as wl
-from test_review_findings import Learning, Repo, Search
+import test_review_findings as first
 
 ASK = "zebrafish quagga"
 
 
-class Pointers(Repo):
+class Pointers(first.Repo):
     def one(self):
         lines = self.pointers(ASK)
         self.assertEqual(len(lines), 1, lines)
@@ -38,10 +38,10 @@ class Pointers(Repo):
         project = os.path.join(self.root, "sub")
         self.wiki("`HEAD:../README.md` — " + ASK, root=project)
         self.commit()
-        self.assertIn("(gone;", self.hook(ASK, cwd=project))
+        self.assertIn("(not here now;", self.hook(ASK, cwd=project))
         self.wiki("`typo:a.py` `only_in_feature` — " + ASK, root=project)
         os.remove(os.path.join(project, "a.py"))
-        self.assertIn("`typo:a.py` `only_in_feature` — %s (gone;" % ASK, self.hook(ASK, cwd=project))
+        self.assertIn("`typo:a.py` `only_in_feature` — %s (not here now;" % ASK, self.hook(ASK, cwd=project))
 
     def test_no_move_to_examples_comments_strings_or_lookalikes(self):
         decoys = {
@@ -57,7 +57,7 @@ class Pointers(Repo):
             with self.subTest(name):
                 self.file(name, text)
                 self.commit()
-                self.assertIn("`gone.py` `Cart.total` — %s (gone;" % ASK, self.one())
+                self.assertIn("`gone.py` `Cart.total` — %s (not here now;" % ASK, self.one())
                 git(self.root, "rm", "--quiet", "-f", name)
         self.file("real.ts", "export class Cart {\n  total(\n    x: number,\n  ): number {\n    return 1;\n  }\n}\n")
         self.commit()
@@ -96,7 +96,7 @@ class Pointers(Repo):
         (Path(self.root) / WIKI_DIR / "real.py").write_text("def load_it(): pass\n", encoding="utf-8")
         os.symlink(".claude/memory/real.py", os.path.join(self.root, "settings.py"))
         self.commit()
-        self.assertIn("(gone;", self.one())
+        self.assertIn("(not here now;", self.one())
 
     def test_a_trap_missing_from_the_checkout_is_dropped_without_git(self):
         self.file("old.py", "def parse_map(): pass\n")
@@ -122,7 +122,7 @@ class Pointers(Repo):
         self.assertIn("t.md", self.hook("REF-471 Git.run", WAYMARK_HOOK_WHERE_CHARS=5))
 
 
-class Words(Search):
+class Words(first.Search):
     # Only the tests below; the inherited ones run in their own module.
     test_exact_qualified_names = test_thai_filler_and_page_titles_do_not_qualify = None
     test_repository_workflow_phrases = test_lookup_prints_only_the_bullets_that_match_one_word = None
@@ -182,8 +182,8 @@ class Snapshots(unittest.TestCase):
         self.assertIsNone(maplib.definition("class Outer:\n    class Inner:\n        def run(self): pass\n", "Outer.run", "a.py"))
 
 
-class Counting(Learning):
-    for _name in [n for n in dir(Learning) if n.startswith("test_")]:
+class Counting(first.Learning):
+    for _name in [n for n in dir(first.Learning) if n.startswith("test_")]:
         locals()[_name] = None
 
     def rows(self):

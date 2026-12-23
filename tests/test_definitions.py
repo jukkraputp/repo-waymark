@@ -10,7 +10,7 @@ import definitions  # noqa: E402
 
 def names(path, text):
     known = definitions.all_definitions(path, text)
-    return None if known is None else {".".join(chain) for chain, _, _ in known}
+    return None if known is None else {".".join(chain) for chain, *_ in known}
 
 
 class Languages(unittest.TestCase):
@@ -51,7 +51,7 @@ class Languages(unittest.TestCase):
 
     def test_java_constants_with_a_body_start_at_their_own_line(self):
         text = "enum Policy {\n  FIRST() {\n    int go(int x) {\n    }\n  },\n\n  SECOND() {\n  };\n}\n"
-        found = {".".join(chain): (start, end) for chain, start, end in definitions.all_definitions("a.java", text)}
+        found = {".".join(chain): (start, end) for chain, start, end, _ in definitions.all_definitions("a.java", text)}
         self.assertEqual((found["Policy.SECOND"], found["Policy.FIRST"]), ((6, 8), (1, 5)))
 
     def test_languages_that_were_not_compared_are_not_judged(self):

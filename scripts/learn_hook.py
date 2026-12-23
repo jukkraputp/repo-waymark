@@ -28,15 +28,47 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SEARCH, READ, EDIT = "s", "r", "e"
 TOOL_KINDS = {"Grep": SEARCH, "Glob": SEARCH, "Read": READ, "Edit": EDIT, "MultiEdit": EDIT,
               "Write": EDIT, "NotebookEdit": EDIT}
-SEARCH_COMMANDS = {"rg", "grep", "egrep", "fgrep", "find", "fd", "ag", "ack"}
-READ_COMMANDS = {"cat", "head", "tail", "sed", "less", "bat", "nl"}
-# Options that take a value, which is neither a pattern nor a place to search. `e` and `f` give the pattern.
-RG_VALUES = (set("efgtTABCmMjrEd"), {"--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--context",
-             "--after-context", "--before-context", "--max-count", "--max-depth", "--max-columns", "--threads", "--replace",
-             "--encoding", "--sort", "--sortr", "--color", "--colors", "--engine", "--pre"})
-GREP_VALUES = (set("efABCmdD"), {"--regexp", "--file", "--context", "--after-context", "--before-context", "--max-count",
-               "--include", "--exclude", "--exclude-dir", "--exclude-from", "--color", "--label"})
-FD_VALUES = (set("etdExXcjS"), {"--extension", "--type", "--max-depth", "--exclude", "--exec", "--color", "--threads", "--size"})
+
+
+def _options(flags, values, long_flags="", long_values="", pattern="", pattern_given=""):
+    """What a program's options mean: letters and names that stand alone, ones that take a value, ones whose
+    value is the pattern or script, and ones that leave no pattern among the plain arguments."""
+    return (set(flags), set(values), set(long_flags.split()), set(long_values.split()), set(pattern.split()),
+            set(pattern_given.split()))
+
+
+# A command with an option that is not listed here is not counted: its value could be taken for a file.
+GREP = _options("abcEFGHhIiLlnoPqRrsvwxyzUZT0123456789", "efABCmdD",
+                "recursive dereference-recursive ignore-case no-ignore-case line-number extended-regexp fixed-strings "
+                "basic-regexp perl-regexp word-regexp line-regexp files-with-matches files-without-match count "
+                "only-matching invert-match with-filename no-filename no-messages text quiet silent null color colour",
+                "regexp file context after-context before-context max-count include exclude exclude-dir exclude-from label",
+                "e f regexp file")
+GIT_GREP = _options("abcEFGHhIiLlnoPqrvwWpz0123456789", "efABCm",
+                    "cached untracked no-index recurse-submodules ignore-case line-number extended-regexp fixed-strings "
+                    "perl-regexp basic-regexp word-regexp files-with-matches name-only files-without-match count only-matching "
+                    "invert-match show-function function-context heading break color no-color text quiet full-name column",
+                    "max-depth max-count threads context after-context before-context", "e f")
+RG = _options("abcFHhIiLlNnoPpqSsUuvwxz0.", "efgtTABCmMjrEd",
+              "files hidden no-hidden no-ignore no-ignore-vcs ignore-case smart-case case-sensitive fixed-strings word-regexp "
+              "line-regexp line-number no-line-number heading no-heading files-with-matches files-without-match count "
+              "count-matches only-matching multiline multiline-dotall pcre2 json vimgrep follow invert-match no-messages "
+              "with-filename no-filename null stats trim text column no-config unrestricted pretty quiet",
+              "regexp file glob iglob type type-not context after-context before-context max-count max-depth max-columns "
+              "threads replace encoding sort sortr color colors engine ignore-file max-filesize", "e f regexp file", "files")
+FD = _options("HIusgFaLlp0i1", "etdEcjS",
+              "hidden no-ignore glob fixed-strings absolute-path follow full-path ignore-case case-sensitive print0",
+              "extension type max-depth min-depth exclude color threads size")
+SEARCH_OPTIONS = {"grep": GREP, "egrep": GREP, "fgrep": GREP, "rg": RG, "fd": FD}
+READ_OPTIONS = {
+    "cat": _options("AbeEnstTuv", ""),
+    "nl": _options("p", "bdfhilnsvw"),
+    "head": _options("qvz0123456789", "nc", "quiet silent verbose", "lines bytes"),
+    "tail": _options("fFqrvz0123456789", "nc", "follow quiet silent verbose", "lines bytes"),
+    "less": _options("NRSFXiIn", ""),
+    "bat": _options("npA", "rlH", "number plain show-all", "line-range language style color paging highlight-line"),
+    "sed": _options("nErsuz", "ef", "quiet silent regexp-extended separate null-data", "expression file", "e f expression file"),
+}
 MAX_COMMAND = 4000
 MAX_STATE_BYTES = 1000000
 STATE_AGE_S = 7 * 86400
@@ -100,21 +132,24 @@ def drop_stale(folder, now):
 # ---------------------------------------------------------------- PostToolUse
 
 
+_SHELL_TOKEN = re.compile(r"""(?P<space>(?:[ \t\r]|\\\n)+)
+    | (?P<op>&&|\|\||;;|\|&|&>>?|\d*<<<|\d*<<-?|\d*>>|\d*>&|\d*<&|\d*>\||\d*<>|\d*>|\d*<|[;|&()\n])
+    | (?P<comment>\#[^\n]*)
+    | (?P<word>(?:'[^']*' | "(?:\\.|[^"\\])*" | \\[^\n] | \\\n | [^\s'"\\;|&()<>])+)""", re.X | re.S)
+_WORD_PART = re.compile(r"""'([^']*)'|"((?:\\.|[^"\\])*)"|\\\n|\\(.)|([^'"\\]+)""", re.S)
+
+
+def _word(raw):
+    """The word after the shell removes its quotes, or None when it runs a command inside."""
+    if re.search(r"`|\$\(|\$'", re.sub(r"'[^']*'", "", raw)):
+        return None
+    return "".join(m[1] or re.sub(r"\\\n|\\([$`\"\\])", r"\1", m[2] or "") or m[3] or m[4] or "" for m in _WORD_PART.finditer(raw))
+
+
 def split_command(command):
     """The command as pipelines of word lists, with redirect targets apart: [[(words, targets), …], …], or
-    None when it cannot be read for certain. A heredoc's body, and whatever follows it, is left out."""
-    import shlex
-    heredoc = re.search(r"(?<!<)<<-?\s*['\"\\]?\w", command)
-    if heredoc:
-        end = command.find("\n", heredoc.end())
-        command = command if end < 0 else command[:end]
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&<>()\n")
-    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
-    pipelines, words, targets, take = [[]], [], [], None
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return None
+    None when it cannot be read for certain. Comments and heredoc bodies are left out."""
+    pipelines, words, targets, take, heredocs, at = [[]], [], [], None, [], 0
 
     def close(new_pipeline):
         nonlocal words, targets
@@ -124,48 +159,75 @@ def split_command(command):
         if new_pipeline:
             pipelines.append([])
 
-    for token in tokens:
-        if token and not token.strip(";|&<>()\n"):
-            for op in re.findall(r"&&|\|\||\|&|&>>?|>>|>&|>\||<<<|<<-?|<>|[;|&<>()\n]", token):
-                if op in ("|", "|&"):
-                    close(False)
-                elif op in (">", ">>", ">|"):
-                    descriptor = words.pop() if words and words[-1].isdigit() else "1"
-                    take = "out" if descriptor == "1" else "skip"
-                elif op in ("<", "<<", "<<-", "<<<", ">&", "&>", "&>>", "<>"):
-                    take = "skip"
-                else:
-                    close(True)
-                    take = None
-        elif take:
+    while at < len(command):
+        match = _SHELL_TOKEN.match(command, at)
+        if not match:
+            return None   # an open quote
+        at = match.end()
+        op = match["op"]
+        if match["word"]:
+            word = _word(match["word"])
+            if word is None:
+                return None
             if take == "out":
-                targets.append(token)
+                targets.append(word)
+            elif take == "end":
+                heredocs[-1] = (word, heredocs[-1][1])
+            elif take is None:
+                words.append(word)
             take = None
-        else:
-            words.append(token)
+        elif op:
+            if take or op in ("(", ")", ";;"):
+                return None   # a subshell, a function, a process substitution or a broken redirect
+            kind = op.lstrip("0123456789")
+            if kind in ("|", "|&"):
+                close(False)
+            elif kind in ("<<", "<<-"):
+                take = "end"
+                heredocs.append((None, kind == "<<-"))
+            elif kind in (">", ">>", ">|"):
+                take = "out" if op[0] in ">1" else "skip"
+            elif kind in ("<", "<<<", ">&", "<&", "&>", "&>>", "<>"):
+                take = "skip"
+            else:
+                close(True)
+            if op == "\n":
+                for end, tabs in heredocs:
+                    while at < len(command):
+                        line, _, _ = command[at:].partition("\n")
+                        at += len(line) + 1
+                        if (line.lstrip("\t") if tabs else line) == end:
+                            break
+                heredocs = []
+    if take:
+        return None
     close(False)
     return [p for p in pipelines if p]
 
 
-def _operands(args, values):
-    """(plain arguments, whether an option already gave the pattern)."""
-    short, long = values
+def _operands(args, options):
+    """(plain arguments, whether an option already gave the pattern), or None for an option that is not known."""
+    flags, values, long_flags, long_values, pattern, given_by = options
     plain, given, args = [], False, iter(args)
     for arg in args:
         if arg == "--":
             plain += args
         elif arg.startswith("--"):
-            name, inline, _ = arg.partition("=")
-            given = given or name in ("--regexp", "--file", "--files")
-            if name in long and not inline:
+            name, inline, _ = arg[2:].partition("=")
+            if name not in long_flags and name not in long_values:
+                return None
+            given = given or name in pattern or name in given_by
+            if name in long_values and not inline:
                 next(args, None)
         elif arg.startswith("-") and len(arg) > 1:
             for i, letter in enumerate(arg[1:], 2):
-                if letter in short:
-                    given = given or letter in "ef"
+                if letter in values:
+                    given = given or letter in pattern
                     if i == len(arg):
                         next(args, None)
                     break
+                if letter not in flags:
+                    return None
         else:
             plain.append(arg)
     return plain, given
@@ -177,47 +239,75 @@ def _existing(words, cwd):
 
 
 def _search_scope(program, args, cwd):
-    """The existing paths a search command names, else the directory it runs in. A pattern or an option's
-    value is never looked at, even when a file of that name exists."""
+    """The existing paths a search command names, else the directory it runs in; None when that is not
+    certain. A pattern or an option's value is never looked at, even when a file of that name exists."""
     if program == "find":
+        while args and args[0] in ("-H", "-L", "-P"):
+            args = args[1:]
         places = args[:next((i for i, a in enumerate(args) if a.startswith(("-", "(", "!"))), len(args))]
     else:
-        values = FD_VALUES if program == "fd" else RG_VALUES if program in ("rg", "ag", "ack") else GREP_VALUES
-        places, given = _operands(args, values)
-        places = places if given and program != "fd" else places[1:]
+        if program == "git" and "--" in args:   # what stands before it may be a revision
+            split = args.index("--")
+            args, after = args[:split], args[split + 1:]
+        else:
+            after = None
+        read = _operands(args, GIT_GREP if program == "git" else SEARCH_OPTIONS[program])
+        if read is None:
+            return None
+        places = after if after is not None else read[0] if read[1] else read[0][1:]
     # An unexpanded pattern such as `src/*.py` searches below its fixed part.
     places = [re.split(r"[*?\[{]", p)[0].rpartition("/")[0] or "." if re.search(r"[*?\[{]", p) else p for p in places]
     return _existing(places, cwd) if places else [os.path.normpath(cwd)]
 
 
+def _sed_files(args):
+    """(files, whether sed changes them), or None when that is not certain."""
+    in_place, rest = False, []
+    for i, arg in enumerate(args):
+        if arg.startswith(("-i", "--in-place")) and not in_place:
+            in_place = True
+            if arg == "-i" and args[i + 1:i + 2] == [""]:   # BSD sed takes the suffix as its own argument
+                return _sed_files(["-i.bak"] + rest + args[i + 2:])
+        else:
+            rest.append(arg)
+    read = _operands(rest, READ_OPTIONS["sed"])
+    return None if read is None else (read[0] if read[1] else read[0][1:], in_place)
+
+
 def classify_command(command, cwd="."):
-    """[(kind, paths)] for what a shell command searches, prints or edits; [] when it cannot be read.
+    """[(kind, paths)] for what a shell command searches, prints or edits. What cannot be read for certain
+    is left out: a missed search costs nothing, and a search term must not be stored as a path.
 
     Only the first command of a pipeline counts, so `npm test | grep FAIL` is not a search, except that
     `tee` writes anywhere in it. Only paths that exist are kept."""
     events = []
-    for pipeline in split_command(command[:MAX_COMMAND]) or []:
+    for pipeline in (split_command(command) if len(command) <= MAX_COMMAND else None) or []:
         words, targets = pipeline[0]
         if not words:
             continue
         program, args = os.path.basename(words[0]), words[1:]
-        if program == "cd" and args:
-            cwd = os.path.join(cwd, args[0])
+        if program == "cd":
+            cwd = os.path.join(cwd, args[0]) if len(args) == 1 else ""
+            if not os.path.isdir(cwd):
+                break   # where the rest runs is not known
             continue
-        plain = [a for a in args if not a.startswith("-")]
         written = [w for part, _ in pipeline if part and part[0] == "tee" for w in part[1:] if not w.startswith("-")]
-        if program in READ_COMMANDS or program in ("echo", "printf"):
+        if program in READ_OPTIONS or program in ("echo", "printf"):
             written += [w for _, out in pipeline for w in out if w != "/dev/null"]
-        if program == "sed" and any(a.startswith(("-i", "--in-place")) for a in args):
-            written += plain
+        files, sed = None, _sed_files(args) if program == "sed" else None
+        if sed:
+            files = sed[0]
+            written += files if sed[1] else []
+        elif program in READ_OPTIONS and program != "sed":
+            files = (_operands(args, READ_OPTIONS[program]) or (None,))[0]
         if written:
             events.append((EDIT, _existing(written, cwd)))
-        elif program in SEARCH_COMMANDS or words[:2] == ["git", "grep"]:
-            scope = _search_scope("grep" if program == "git" else program, args[1:] if program == "git" else args, cwd)
+        elif program in SEARCH_OPTIONS or program == "find" or words[:2] == ["git", "grep"]:
+            scope = _search_scope(program, args[1:] if program == "git" else args, cwd)
             if scope:
                 events.append((SEARCH, scope))
-        elif program in READ_COMMANDS:
-            events.append((READ, [p for p in _existing(plain, cwd) if os.path.isfile(p)]))
+        elif files:
+            events.append((READ, [p for p in _existing(files, cwd) if os.path.isfile(p)]))
     return events
 
 
@@ -235,7 +325,8 @@ def count(payload):
         events = [(kind, [found] if found else [])]
     else:
         return
-    state = state_path(payload.get("session_id"), ".jsonl") if events else None
+    # Without a prompt ID, an event cannot be told from one that an earlier turn left running.
+    state = state_path(payload.get("session_id"), ".jsonl") if events and payload.get("prompt_id") else None
     if state is None or (os.path.exists(state) and os.path.getsize(state) > MAX_STATE_BYTES):
         return
     # One write per call keeps lines whole when tools run in parallel.
@@ -258,7 +349,7 @@ def load_events(state, prompt_id):
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if not prompt_id or row.get("p") in (None, prompt_id):
+                if prompt_id and row.get("p") == prompt_id:
                     events.append(row)
     except OSError:
         pass

@@ -6,6 +6,7 @@ types count. Every name carries its owner chain, so `Cart.total` never means ano
 wrong answer sends an agent to the wrong place, so what is not recognized for certain is left out.
 """
 import ast
+import bisect
 import posixpath
 import re
 from functools import lru_cache
@@ -20,18 +21,21 @@ _SEPARATOR = re.compile(r"\.|::|#|:")
 _COMMENT = r"//[^\n]*|/\*.*?(?:\*/|\Z)"
 _STRING = r"|\"\"\".*?(?:\"\"\"|\Z)|\"(?:\\.|[^\"\\\n])*\""
 _CHARACTER = r"|'(?:\\[^'\n]+|[^'\\\n]|\\')'"   # 'a' is a character, and <'a> is not
-_SCRIPT_NOISE = re.compile(_COMMENT + _STRING + r"|'''.*?(?:'''|\Z)|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*(?:`|\Z)", re.S)
+_DART_NOISE = re.compile(_COMMENT + _STRING + r"|'''.*?(?:'''|\Z)|'(?:\\.|[^'\\\n])*'", re.S)
 _GO_NOISE = re.compile(_COMMENT + _STRING + _CHARACTER + r"|`[^`]*(?:`|\Z)", re.S)
 _DIRECTIVE_NOISE = re.compile(
     _COMMENT + r"|@\"(?:\"\"|[^\"])*\"|^[ \t]*#(?:if|elif|elseif|else|endif|region|endregion|pragma|nullable|define)\b[^\n]*"
     + _STRING + _CHARACTER, re.S | re.M)
 _RUST_NOISE = re.compile(_COMMENT + r"|\bb?r(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"" + _CHARACTER, re.S)
 _CHARACTER_NOISE = re.compile(_COMMENT + _STRING + _CHARACTER, re.S)
-_JS_REGEX = re.compile(r"(?<=[=(,:\[!&|?;{}>\n])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*")
+_SCRIPT_TOKEN = re.compile(_COMMENT + r"|(?P<string>\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')|(?P<word>[\w$]+)|\s+|(?P<other>.)", re.S)
+_SCRIPT_REGEX = re.compile(r"/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*")
+_BEFORE_REGEX = {"return", "typeof", "case", "default", "in", "of", "do", "else", "void", "delete", "throw", "new",
+                 "instanceof", "yield", "await"}   # after any other word a slash divides
 _LUA_NOISE = re.compile(r"--\[(=*)\[.*?(?:\]\1\]|\Z)|--[^\n]*|\[(=*)\[.*?(?:\]\2\]|\Z)|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.S)
 _ANNOTATION = re.compile(r"\s*(?:@[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?|#?!?\[[^\]]*\])")
 _CONTAINER = re.compile(r"^(?:[\w()]+\s+)*?(?:class|struct|interface|trait|mixin|enum|object|module|namespace|record"
-                        r"|extension(?:\s+type)?)\s+(?!(?:on|class|func|fun|var|let|val)\b)(?:\w+\.)*([\w$]+)")
+                        r"|extension(?:\s+type)?)\s+(?!(?:on|class|func|fun|var|let|val|extends|implements)\b)(?:\w+\.)*([\w$]+)")
 _ALIAS = re.compile(r"^(?:export\s+|declare\s+|pub(?:\([^)]*\))?\s+|public\s+|internal\s+)*(?:type|typealias|typedef)\s+([\w$]+)", re.M)
 _GO_TYPE = re.compile(r"^type\s+(\w+)\b")
 _IMPL = re.compile(r"^(?:unsafe\s+)?impl\b(?:.*\bfor\s+|\s*(?:<.*?>\s+)?(?!.*\bfor\b))&?(?:'\w+\s+)?(?:mut\s+)?(?:\w+::)*(\w+)\s*(?:<|$)", re.S)
@@ -48,6 +52,52 @@ _NOT_NAMES = _NOT_DECLARED | {"function", "func", "fun", "fn", "extends", "imple
 
 def _blank(match):
     return re.sub(r"[^\n]", " ", match[0])
+
+
+def _blank_script(text):
+    """JavaScript or TypeScript without comments, strings, regular expressions and templates. Raises
+    ValueError where a slash may divide or start a regular expression."""
+    out, at, before, templates = [], 0, "", []
+
+    def template(at):
+        """The end of the template text from `at`: past its closing backtick, or past the next `${`."""
+        match = re.compile(r"(?:\\.|\$(?!\{)|[^`\\$])*(`|\$\{)", re.S).match(text, at)
+        if not match:
+            raise ValueError("unterminated template")
+        if match[1] == "`":
+            templates.pop()
+        else:
+            templates[-1] = 1
+        return match.end()
+
+    while at < len(text):
+        match = _SCRIPT_TOKEN.match(text, at)
+        end, token, inside = match.end(), match["other"], bool(templates)
+        kept = not inside and match["string"] is None and not match[0].startswith(("//", "/*"))
+        if token == "/":
+            line = text[at + 1:].split("\n", 1)[0]
+            if before in (")", "}") and "/" in line and not line.startswith(">"):
+                raise ValueError("a division or a regular expression")
+            if before in _BEFORE_REGEX or (before in "([,;:=!&|?{+-*%^~<>" and text[at - 1:at] != "<"):
+                regex = _SCRIPT_REGEX.match(text, at)
+                if regex:
+                    end, kept, token = regex.end(), False, "0"
+        elif token == "`":
+            templates.append(0)
+            end, kept = template(end), False
+        elif inside and token == "{":
+            templates[-1] += 1
+        elif inside and token == "}":
+            templates[-1] -= 1
+            if templates[-1] == 0:
+                end = template(end)
+        out.append(text[at:end] if kept else re.sub(r"[^\n]", " ", text[at:end]))
+        if match["word"] or match["string"] is not None or token:
+            before = match["word"] or (token if token and token != "`" else "0")
+        at = end
+    if templates:
+        raise ValueError("unterminated template")
+    return "".join(out)
 
 
 def _last_declaration(header):
@@ -93,6 +143,9 @@ def _declared(header, in_type, ext):
     for pattern in (_GO_TYPE, _CONTAINER):
         match = pattern.match(text)
         if match and not (ext == ".cs" and re.search(r"\bobject\s", match[0])):   # `object` is a return type in C#
+            rest = re.sub(r"[=-]>", "", text[match.end():])
+            if re.search(r"\bclass\b", rest) or rest.count("<") != rest.count(">"):
+                return None   # the block belongs to a class or a type inside the header
             return (match[1],), "extends" if ext == ".swift" and "extension" in match[0].split() else "type"
     match = _KEYWORD_FUNCTION.match(text)
     if match:
@@ -113,14 +166,14 @@ def _declared(header, in_type, ext):
 
 
 def _brace_definitions(text, ext):
-    noise = {".go": _GO_NOISE, ".rs": _RUST_NOISE, ".cs": _DIRECTIVE_NOISE, ".swift": _DIRECTIVE_NOISE}.get(
-        ext, _SCRIPT_NOISE if ext in SCRIPT or ext == ".dart" else _CHARACTER_NOISE)
+    noise = {".go": _GO_NOISE, ".rs": _RUST_NOISE, ".cs": _DIRECTIVE_NOISE, ".swift": _DIRECTIVE_NOISE,
+             ".dart": _DART_NOISE}.get(ext, _CHARACTER_NOISE)
+    if ext in (".cs", ".swift") and re.search(r"^[ \t]*#(?:if|elif|elseif)\s+(?:false|0)\b", text, re.M):
+        raise ValueError("part of this file is switched off")
     if ext in (".rs", ".kt", ".kts", ".swift") and any(m[0].startswith("/*") and "/*" in m[0][2:] for m in noise.finditer(text)):
         raise ValueError("comments nest in this language, and this file does it")
-    clean = noise.sub(_blank, text)
-    if ext in SCRIPT:
-        clean = _JS_REGEX.sub(_blank, clean)
-    found, scopes, start, parens = [], [], 0, 0
+    clean = _blank_script(text) if ext in SCRIPT else noise.sub(_blank, text)
+    found, scopes, start, parens, outside = [], [], 0, 0, [0]   # outside: where file level ends and begins again
 
     def chain():
         """Names of the enclosing types, or None inside a function or an unknown block."""
@@ -149,6 +202,8 @@ def _brace_definitions(text, ext):
             parens = max(0, parens - 1)
         elif char == "{":
             made = declare(at) if parens == 0 else None
+            if not scopes:
+                outside.append(at)
             scopes.append({"names": (made[0][len(chain()):] if made and made[1] != "member" else None), "made": made,
                            "start": start, "parens": parens})
             start, parens = at + 1, 0
@@ -159,6 +214,8 @@ def _brace_definitions(text, ext):
             if scope["made"] and scope["made"][1] != "extends":
                 found.append((scope["made"][0], scope["made"][2], at + 1))
             parens = scope["parens"]
+            if not scopes:
+                outside.append(at)
             start = scope["start"] if parens else at + 1
         elif parens == 0:
             segment = clean[start:at]
@@ -170,12 +227,13 @@ def _brace_definitions(text, ext):
     if scopes:
         return []
     known = {names for names, _, _ in found}
-    found += [((m[1],), m.start(), m.end()) for m in _ALIAS.finditer(clean) if (m[1],) not in known]
-    return [(names, text.count("\n", 0, a), text.count("\n", 0, b - 1) + 1) for names, a, b in found]
+    found += [((m[1],), m.start(), m.end()) for m in _ALIAS.finditer(clean)
+              if (m[1],) not in known and bisect.bisect_right(outside, m.start()) % 2]
+    return [(names, text.count("\n", 0, a), text.count("\n", 0, b - 1) + 1, text[a:b]) for names, a, b in found]
 
 
 def _lua_definitions(text):
-    lines = _LUA_NOISE.sub(_blank, text).split("\n")
+    lines, source = _LUA_NOISE.sub(_blank, text).split("\n"), text.split("\n")
     found = []
     for i, line in enumerate(lines):
         match = re.match(r"(?:local\s+)?function\s+([\w.:]+)\s*[(<]|(?:local\s+)?([\w.]+)\s*(?::[^=]*)?=\s*function\b", line)
@@ -183,26 +241,30 @@ def _lua_definitions(text):
             end = i if re.search(r"\bend\b\W*$", line) else next(
                 (j for j in range(i + 1, len(lines)) if re.match(r"end\b", lines[j])), None)
             if end is not None:
-                found.append((tuple(_SEPARATOR.split(match[1] or match[2])), i, end + 1))
+                found.append((tuple(_SEPARATOR.split(match[1] or match[2])), i, end + 1, "\n".join(source[i:end + 1])))
     return found
 
 
 def _python_definitions(text):
-    found = []
+    found, lines = [], text.split("\n")
+
+    def add(chain, first, last):
+        found.append((chain, first - 1, last, "\n".join(lines[first - 1:last])))
 
     def visit(body, chain):
         for node in body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 first = min([node.lineno] + [d.lineno for d in node.decorator_list])
-                found.append((chain + (node.name,), first - 1, node.end_lineno))
+                add(chain + (node.name,), first, node.end_lineno)
                 if isinstance(node, ast.ClassDef):
                     visit(node.body, chain + (node.name,))
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                     if isinstance(target, ast.Name):
-                        found.append((chain + (target.id,), node.lineno - 1, node.end_lineno))
+                        add(chain + (target.id,), node.lineno, node.end_lineno)
             elif isinstance(node, (ast.If, ast.Try)):   # such as a fallback import or a version check
-                for part in [node.body, node.orelse] + [h.body for h in getattr(node, "handlers", [])]:
+                never = isinstance(node, ast.If) and isinstance(node.test, ast.Constant) and not node.test.value
+                for part in [[] if never else node.body, node.orelse] + [h.body for h in getattr(node, "handlers", [])]:
                     visit(part, chain)
 
     visit(ast.parse(text).body, ())
@@ -211,7 +273,7 @@ def _python_definitions(text):
 
 @lru_cache(maxsize=64)
 def all_definitions(path, text):
-    """((owner, …, name), first line index, end line index) of each definition, or None when the language is
+    """((owner, …, name), first line index, end line index, source) of each definition, or None when the language is
     not supported or the file does not parse."""
     ext = posixpath.splitext(path)[1].lower()
     try:
@@ -224,15 +286,20 @@ def all_definitions(path, text):
         return None
 
 
+def name_parts(symbol):
+    return tuple(p.strip() for p in _SEPARATOR.split(symbol.partition("(")[0]) if p.strip())
+
+
 def find(path, text, symbol):
     """The definitions of the symbol, or None when the file cannot be judged. `Cart.total` needs `Cart` as
-    the direct owner. A first part that is the file's own name stands for the file: `client.connect` is
-    `connect` at the top level of `client.py`."""
-    parts = tuple(p for p in _SEPARATOR.split(symbol.partition("(")[0].strip()) if p.strip())
+    the direct owner. In languages where a file is a module, a lower-case first part that is the file's own
+    name stands for the file: `client.connect` is `connect` at the top level of `client.py`."""
+    parts = name_parts(symbol)
     known = all_definitions(path, text.replace("\r\n", "\n"))
     if known is None or not parts:
         return None
     found = [d for d in known if d[0][-len(parts):] == parts]
-    if not found and len(parts) > 1 and parts[0] == posixpath.splitext(posixpath.basename(path))[0]:
+    stem, ext = posixpath.splitext(posixpath.basename(path))
+    if not found and len(parts) > 1 and parts[0] == stem and not stem[:1].isupper() and ext in SCRIPT | LUA | {".py", ".pyi"}:
         found = [d for d in known if d[0] == parts[1:]]
     return found

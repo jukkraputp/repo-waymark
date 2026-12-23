@@ -130,7 +130,7 @@ def _pointer_lines(root, cfg, prompt, role_chars):
 
     def usable(b):
         entry = b.entry
-        if entry.trap and entry.ref is None and resolver.file(entry.path) is None:
+        if entry.trap and resolver.file(entry.path) is None:
             return False   # a misleading file that is not here cannot mislead
         try:
             found = resolver.resolve(entry)
@@ -153,7 +153,7 @@ def _pointer_lines(root, cfg, prompt, role_chars):
         elif state == "symbol":
             symbol, note = "", " (no `%s` there now; fix %s)" % (entry.symbol, page)
         elif state == "gone":
-            note = " (gone; fix %s)" % page
+            note = " (not here now; fix %s)" % page
         bare = "%s`%s`%s" % ("trap: " if entry.trap else "", pointer, symbol)
         role = _trim_role(entry.role, role_chars)
         lines = [bare + " — " + role + note, bare + note] if role else [bare + note]

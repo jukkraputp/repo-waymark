@@ -385,7 +385,7 @@ class HookMap(unittest.TestCase):
         os.remove(os.path.join(self.root, "lib/b.py"))
         self.commit()
         self.assertEqual(self.lines(self.hook()),
-                         ["`lib/a.py` `Gone.away` — zebrafish quagga (gone; fix .claude/memory/t.md)"])
+                         ["`lib/a.py` `Gone.away` — zebrafish quagga (not here now; fix .claude/memory/t.md)"])
 
     def test_moved_symbol_is_pointed_at_its_new_home(self):
         self.file("lib/a.py", "class Fish:\n    pass\n")

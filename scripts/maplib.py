@@ -40,6 +40,7 @@ _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
 _SYMBOL_SPLIT = re.compile(r"\.|::|#")
 _CHECKED = re.compile(r"^Checked at `([0-9a-f]{7,40})`")
 MAX_MOVE_CANDIDATES = 60
+MAX_MOVE_BYTES = 1500000   # and only when they can be read in about a second
 MAX_MOVE_SEARCHES = 4   # per prompt
 
 
@@ -323,10 +324,28 @@ def definition(text, symbol, path):
     """The lines that define the symbol, or None when that is not certain: the language is unknown, there is
     no definition, or there are several that are not overloads of one name."""
     found = definitions.find(path, text, symbol)
-    if not found or len({names for names, _, _ in found}) > 1:
+    if not found or len({d[0] for d in found}) > 1:
         return None
-    lines = text.replace("\r\n", "\n").split("\n")
-    return [line.rstrip() for _, start, end in found for line in lines[start:end] if line.strip()]
+    return [line.rstrip() for d in found for line in d[3].split("\n") if line.strip()]
+
+
+def holds(path, text, symbol, strict=True):
+    """Whether the text still has the symbol under the owner its name gives. The definition settles it. Failing
+    that, the words do, since an inherited or generated member has no definition here. Strictly, to send
+    someone to another place, every owner must be there. Loosely, to keep what a bullet says, only a
+    definition under another owner while the named one is gone counts against it."""
+    parts = definitions.name_parts(symbol or "")
+    if not has_symbol(text, symbol):
+        return False
+    if len(parts) < 2 or definitions.find(path, text, symbol):
+        return True
+    around = set(re.split(r"[/.]", path)) | {"crate", "self", "this", "super"}
+    owners = [p for p in parts[:-1] if p not in around]
+    absent = [p for p in owners if not has_symbol(text, p)]
+    if not strict:   # outer parts may name the package
+        return not (owners and owners[-1] in absent and definitions.find(path, text, parts[-1]))
+    return not absent and not (owners and definitions.find(path, text, parts[-1])
+                               and definitions.find(path, text, owners[-1]) == [])
 
 
 class Resolver(object):
@@ -354,9 +373,9 @@ class Resolver(object):
         real = self.file(path)
         return wl.read(real) if real and os.path.getsize(real) <= MAX_SYMBOL_FILE_BYTES else None
 
-    def mentions(self, path, symbol):
+    def holds(self, path, symbol, strict=True):
         text = self.text(path) if symbol else ""
-        return text is None or has_symbol(text, symbol)
+        return not strict if text is None else holds(path, text, symbol, strict)
 
     def renamed(self, path):
         """Where Git says the file went, staged or committed, or None."""
@@ -378,17 +397,18 @@ class Resolver(object):
         return None
 
     def defined_in(self, symbol):
-        """The one tracked source file that certainly defines the symbol, or None."""
+        """The one tracked source file that certainly defines the symbol, and only once, or None."""
         name = symbol_name(symbol)
         rc, out = self.git.run("grep", "-lzwF", "-e", name)
         paths = [p for p in out.split("\0") if p] if rc == 0 else []
-        if len(paths) > MAX_MOVE_CANDIDATES:
+        size = sum(os.path.getsize(real) for real in map(self.file, paths[:MAX_MOVE_CANDIDATES]) if real)
+        if len(paths) > MAX_MOVE_CANDIDATES or size > MAX_MOVE_BYTES:
             return None
-        found = []
+        found = set()
         for path in paths:
-            if not os.path.islink(os.path.join(self.code_root, path)) and definitions.find(path, self.text(path) or "", symbol):
-                found.append(path)
-        return found[0] if len(found) == 1 else None
+            if not os.path.islink(os.path.join(self.code_root, path)):
+                found |= {(path, d[0]) for d in definitions.find(path, self.text(path) or "", symbol) or ()}
+        return found.pop()[0] if len(found) == 1 else None
 
     def moved(self, entry, path):
         key = (path if self.file(path) is None else None, entry.symbol)
@@ -396,7 +416,7 @@ class Resolver(object):
             target = None
             if key[0]:
                 target = self.renamed(path)
-                target = target if target and self.mentions(target, entry.symbol) else None
+                target = target if target and self.holds(target, entry.symbol) else None
             if target is None and entry.symbol:
                 target = self._defined(entry.symbol)
             self._moves[key] = target
@@ -412,11 +432,11 @@ class Resolver(object):
     def resolve(self, entry):
         """(state, pointer). `ok` holds. `moved`: the file or symbol is now at the returned path.
         `elsewhere`: the file only uses the symbol and the returned file defines it. `symbol`: the file is
-        there, the symbol is not. `gone`: neither was found."""
+        there, the symbol is not. `gone`: the file is not there, nor certainly anywhere else."""
         path = posixpath.normpath(entry.path)
         if path.startswith("../") or posixpath.isabs(path):
             return "gone", entry.pointer
-        here = self.file(path) is not None and self.mentions(path, entry.symbol)
+        here = self.file(path) is not None and self.holds(path, entry.symbol, strict=entry.ref is not None)
         if entry.ref is not None:
             return self._resolve_ref(entry, path, here)
         if here:
@@ -437,8 +457,10 @@ class Resolver(object):
         if self.file(path):
             return "symbol", path
         commit = self.git.commit(self.main_ref)
-        if commit and blob_at(self.git, commit, self.git.project_path(path)):
-            return "ok", "%s:%s" % (self.main_ref, path)
+        oid = blob_at(self.git, commit, self.git.project_path(path)) if commit else None
+        if oid:
+            text = blob_text(self.git, oid) if entry.symbol else None
+            return "ok" if text is None or holds(path, text, entry.symbol, strict=False) else "symbol", "%s:%s" % (self.main_ref, path)
         return ("gone", entry.pointer) if commit or self.git.commit("HEAD") else ("ok", entry.pointer)
 
     def _resolve_ref(self, entry, path, here):
@@ -452,7 +474,7 @@ class Resolver(object):
         if here and self.git.is_ancestor(commit, "HEAD"):
             return "ok", path
         text = blob_text(self.git, oid) if entry.symbol else None
-        return ("ok" if text is None or has_symbol(text, entry.symbol) else "symbol"), "%s:%s" % (entry.ref, path)
+        return ("ok" if text is None or holds(path, text, entry.symbol, strict=False) else "symbol"), "%s:%s" % (entry.ref, path)
 
 
 def changed_since_written(section, git, main_ref, page_rel):
