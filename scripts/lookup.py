@@ -29,6 +29,7 @@ from functools import lru_cache
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import maplib  # noqa: E402
+import mapsearch  # noqa: E402
 import wikilib as wl  # noqa: E402
 
 MAX_MAP_SEARCH_BYTES = 2_000_000
@@ -131,10 +132,14 @@ def map_lines(entry):
                               " `%s`" % entry.symbol if entry.symbol else "", entry.role)
 
 
-def print_map(section, indent="   "):
+def print_map(section, linenos=(), indent="   "):
+    """The map, or only its bullets on `linenos` when the query picked some out."""
     print("%sWhere to look:" % indent)
-    for entry in section.entries:
+    shown = [e for e in section.entries if e.lineno in linenos] or section.entries
+    for entry in shown:
         print("%s  - %s" % (indent, map_lines(entry)))
+    if len(shown) < len(section.entries):
+        print("%s  (%d more on the page)" % (indent, len(section.entries) - len(shown)))
 
 
 def map_json(section):
@@ -223,6 +228,11 @@ def main(argv):
     def page_map(name):
         return maplib.map_for_page(root, cfg, name)
 
+    picked = {}
+    if opts["blocks"] == "top" and not opts["json"]:
+        for b in mapsearch.search(mapsearch.load(root, cfg), query, 8):
+            picked.setdefault(b.page, set()).add(b.entry.lineno)
+
     map_slots = 3 if opts["blocks"] == "top" else len(top) + len(map_hits)
     if opts["json"]:
         res = {"query": {"keywords": sorted(kws), "identifiers": idents}, "hits": [], "body": {}, "deep": deep}
@@ -269,7 +279,7 @@ def main(argv):
         print("%d. %s — %s  (%s; matched: %s)" % (n, e.title, page_path, e.cat, match))
         section = page_map(e.page) if e.page and map_slots > 0 else None
         if section:
-            print_map(section)
+            print_map(section, picked.get(e.page, ()))
             map_slots -= 1 if opts["blocks"] == "top" else 0
         pg = status_page(e.page)
         if pg and pg.status_error:
@@ -286,7 +296,7 @@ def main(argv):
     for n, (name, title, matched, section, _) in enumerate(map_hits, len(top) + 1):
         print("%d. %s — %s  (map match; matched: %s)" % (n, title, wl.wiki_path(root, name, cfg), ", ".join(matched)))
         if map_slots > 0:
-            print_map(section)
+            print_map(section, picked.get(name, ()))
             map_slots -= 1
     if any(bodies.values()):
         printed = True

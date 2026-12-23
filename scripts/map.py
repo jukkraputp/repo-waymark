@@ -5,7 +5,7 @@
     python3 scripts/map.py [--root DIR] suggest [--ref REF] [--max N] [--] TERM...
     python3 scripts/map.py [--root DIR] suggest [--ref REF] [--max N] --commit SHA [--commit SHA ...]
     python3 scripts/map.py [--root DIR] suggest [--max N] --branch REF
-    python3 scripts/map.py [--root DIR] check [--page PAGE.md] [--at N | --replace N] -- BULLET
+    python3 scripts/map.py [--root DIR] check [--page PAGE.md] [--replace N] -- BULLET
 
 `template` prints a page skeleton (H1, About line, the map section) and the index line to add.
 `suggest` reads the selected Git root and prints draft bullets for a person to trim.
@@ -27,8 +27,8 @@ as `REF:path` pointers. Put `--` before TERMs that start with `-`.
 Without exactly one of TERMs, --commit or --branch, `suggest` is a usage error. Exit 0 with
 suggestions, 1 when nothing matches, 2 on usage, configuration or Git errors.
 
-`check` says whether one proposed BULLET would pass the audit at a position in PAGE's map (the end by
-default; without --page, in a new map). It applies the bullet to the page's text in memory and runs the
+`check` says whether one proposed BULLET would pass the audit at the end of PAGE's map, or in place of
+bullet N (without --page, in a new map). It applies the bullet to the page's text in memory and runs the
 audit's own map checks on it, then looks for the same pointer and symbol already in the map. Problems
 that other bullets already had are not reported. Exit 0 when it fits, 1 when it does not, 2 on usage,
 configuration or Git errors.
@@ -255,14 +255,14 @@ def suggest(root, cfg, opts):
     return 0
 
 
-def place(text, bullet, at=None, replace=None):
+def place(text, bullet, replace=None):
     """(page text with the bullet in its map, the bullet's 1-based position). Raises ValueError when the
     position does not exist or the page's current map is malformed."""
     lines = text.replace("\r\n", "\n").split("\n")
     section = maplib.parse_map(text)
     if section is None:
-        if replace is not None or at not in (None, 1):
-            raise ValueError("the page has no map yet, so the only position is 1")
+        if replace is not None:
+            raise ValueError("the page has no map yet, so there is nothing to replace")
         return "\n".join(lines).rstrip("\n") + "\n\n%s\n%s\n\n%s\n" % (
             maplib.MAP_MARKER, maplib.MAP_HEADING, bullet), 1
     if not section.usable:
@@ -273,14 +273,8 @@ def place(text, bullet, at=None, replace=None):
             raise ValueError("--replace must be 1 to %d" % size)
         lines[section.entries[replace - 1].lineno - 1] = bullet
         return "\n".join(lines), replace
-    at = size + 1 if at is None else at
-    if not 1 <= at <= size + 1:
-        raise ValueError("--at must be 1 to %d" % (size + 1))
-    if at > size:
-        lines.insert(section.entries[-1].lineno, bullet)
-    else:
-        lines.insert(section.entries[at - 1].lineno - 1, bullet)
-    return "\n".join(lines), at
+    lines.insert(section.entries[-1].lineno, bullet)
+    return "\n".join(lines), size + 1
 
 
 def _target(entry):
@@ -305,7 +299,7 @@ def check(root, cfg, opts):
             print("S18 " + issue.partition(": ")[2])
         return 1
     try:
-        placed, position = place(text, bullet, opts.at, opts.replace)
+        placed, position = place(text, bullet, opts.replace)
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 2
@@ -326,15 +320,12 @@ def check(root, cfg, opts):
         problems.append("WIKI the pointer is a wiki page; a map points into the code")
     for i, other in enumerate(section.entries, 1):
         if i != position and _target(other) == _target(entry):
-            problems.append("DUPLICATE same pointer and symbol as bullet %d" % (i if i < position or opts.replace else i - 1))
+            problems.append("DUPLICATE same pointer and symbol as bullet %d" % i)
     if problems:
         print("\n".join(problems))
         return 1
     where = opts.page or "a new page"
-    print("OK bullet %d of %d in %s (%s)" % (
-        position, len(section.entries), where,
-        "within the first 3, which the prompt hook shows" if position <= 3
-        else "past the first 3, so only lookup shows it"))
+    print("OK bullet %d of %d in %s" % (position, len(section.entries), where))
     for name in (os.path.basename(p) for p in wl.page_files(root, cfg)):
         if name != opts.page:
             other = maplib.map_for_page(root, cfg, name)
@@ -372,9 +363,7 @@ def main(argv):
     sg.add_argument("terms", nargs="*", metavar="TERM")
     ck = sub.add_parser("check", help="test one proposed bullet against a page's map")
     ck.add_argument("--page", type=_nonempty, metavar="PAGE.md")
-    spot = ck.add_mutually_exclusive_group()
-    spot.add_argument("--at", type=int, metavar="N")
-    spot.add_argument("--replace", type=int, metavar="N")
+    ck.add_argument("--replace", type=int, metavar="N")
     ck.add_argument("bullet", type=_nonempty, metavar="BULLET")
     opts = parser.parse_args(args + tail)
     if opts.cmd == "template":

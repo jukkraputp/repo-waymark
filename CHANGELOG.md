@@ -2,8 +2,16 @@
 
 ## [0.2.0]
 
-- The plugin now records pointers by itself. Two new hooks count the searches and reads a prompt needed before its first edit; when there were at least six and it opened files at `main_ref`, the Stop hook continues the turn once and asks Claude to add the missing "Where to look" bullets, traps or keywords. No script edits the wiki: Claude does, with its ordinary file tools, so the permission mode applies and the change is left uncommitted for review. Silent in plan mode and headless runs, at most twice per session, and never twice for the same file. Turn it off with `"learn": false` or `WAYMARK_LEARN=0`; tune it with `WAYMARK_LEARN_MIN_CALLS` and `WAYMARK_LEARN_MAX`.
-- Added `map.py check`, which tests one proposed bullet at a position in a page's map without writing, and the `/repo-waymark:learn` skill to do the same on request.
+The goal of this release is that an agent gets the right pointer for the fewest tokens. Output and roles are written for agents, not for reading.
+
+- The prompt hook now finds single "Where to look" bullets instead of pages. A bullet is ranked by its own symbol, role and file name, with its page's title and keywords as context, English word forms agree (`redirects`, `redirected`), and phrases in scripts without word spaces, such as Thai, match as written. It shows up to four bullets that answer the prompt, best first. Before, it matched index lines and printed a page's first three bullets whatever the question. See `scripts/mapsearch.py` and the README's retrieval benchmark.
+- Pointers are checked against the checkout before they are shown. One whose symbol or file moved to a single clear place is shown at its new place; one that is gone says so and names the page to fix.
+- Audit `W9` reports a bullet whose symbol changed at `main_ref` since the bullet was written. Reword the bullet, or add ``Checked at `<sha>` `` to the map when it still holds.
+- The plugin records pointers by itself. Two new hooks count the searches and reads a prompt needed before its first edit; after a long search the Stop hook continues the turn once and asks Claude to add what was missing. No script edits the wiki: Claude does, with its ordinary file tools, so the permission mode applies and the change is left uncommitted for review. Silent in plan mode and headless runs, at most twice per session, and never twice for the same file. Turn it off with `"learn": false` or `WAYMARK_LEARN=0`; tune it with `WAYMARK_LEARN_MIN_CALLS` and `WAYMARK_LEARN_MAX`.
+- The plugin also runs `stop_check.py`, which until now had to be copied into each repository.
+- Added `map.py check`, which tests one proposed bullet against a page's map without writing, and the `/repo-waymark:learn` skill to record pointers on request.
+- Shorter hook output: no category, no keywords, no page line when its bullets are shown. The lines start with the pointer; `where:` is gone and `trap:` stays. `WAYMARK_HOOK_WHERE_CHARS` defaults to `480`.
+- Lookup prints only the bullets of a map that match the query, with the number left out; `--blocks all` prints whole maps.
 
 ## [0.1.9]
 

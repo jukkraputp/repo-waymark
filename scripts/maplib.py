@@ -13,6 +13,7 @@ A map is a list of pointers into the code, written by a person or by Claude afte
 Any topic page may carry one, with or without a status block. Nothing here edits a page.
 """
 import os
+import posixpath
 import re
 import sys
 
@@ -36,6 +37,11 @@ _POINTER_SPAN = re.compile(r"^(?P<lead> {0,3}(?:[*+-]|\d{1,9}[.)])[ \t]+(?:Trap:
 _ROLE = re.compile(r"^ — (?P<role>\S.*)$")
 _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
 _SYMBOL_SPLIT = re.compile(r"\.|::|#")
+_CHECKED = re.compile(r"^Checked at `([0-9a-f]{7,40})`")
+# What may stand before a name where it is defined, in the common languages. Also valid as a POSIX ERE.
+_DEFINES = (r"(class|def|func|function|fn|fun|interface|enum|struct|type|trait|mixin|extension|module|const|let|var"
+            r"|val|final|static|void|public|private|protected|internal|async|local|override|abstract)[ \t]+"
+            r"([A-Za-z_][A-Za-z0-9_<>,.?*&]*[ \t]+){0,3}")
 
 
 class MapEntry(object):
@@ -57,6 +63,7 @@ class MapSection(object):
         self.marker_idx = None
         self.start = None
         self.end = None
+        self.checked = None   # commit of an optional "Checked at `sha`" line
 
     @property
     def usable(self):
@@ -147,6 +154,8 @@ def parse_map(text):
         if fenced[j]:
             continue
         if not line.startswith("- "):
+            checked = _CHECKED.match(line)
+            section.checked = checked[1] if checked else section.checked
             if _LIST_ITEM.match(line):
                 section.issues.append("line %d: use `- ` at the start of the line for a map bullet (`*`, `+`, "
                                       "`-` plus a tab, numbered and indented items are not supported)" % (j + 1))
@@ -244,6 +253,17 @@ def map_for_page(root, cfg, name):
     return section if section is not None and section.usable else None
 
 
+def is_only_map(root, cfg, name):
+    """Whether a topic page holds nothing beyond its title, a line or two about it, and a usable map."""
+    path = _page_file(root, cfg, name)
+    section = usable_map(path) if path else None
+    if section is None:
+        return False
+    lines = wl.read(path).split("\n")
+    rest = [l for l in lines[:section.marker_idx] + lines[section.end:] if l.strip() and not l.startswith("# ")]
+    return len(rest) <= 2
+
+
 class GitError(Exception):
     """A Git read failed (not "the file is absent"); only raised when blob_at is called strict."""
 
@@ -294,6 +314,103 @@ def symbol_name(symbol):
     return parts[-1].strip() if parts else ""
 
 
+def has_symbol(text, symbol):
+    """Whether the symbol's last segment is a whole word in the text (true when there is no symbol)."""
+    name = symbol_name(symbol) if symbol else ""
+    return not name or bool(re.search(r"(?<!\w)%s(?!\w)" % re.escape(name), text))
+
+
+def definition(text, symbol):
+    """The lines that define the symbol: its first definition, else its first mention, down to the next
+    line that is not indented deeper. An indentation heuristic, good enough to ask "did it change?"."""
+    name = re.escape(symbol_name(symbol))
+    lines = text.replace("\r\n", "\n").split("\n")
+    start = next((i for rx in (r"^\s*" + _DEFINES + name + r"(?!\w)", r"(?<!\w)" + name + r"(?!\w)")
+                  for i, line in enumerate(lines) if re.search(rx, line)), None)
+    if start is None:
+        return None
+    depth = len(lines[start]) - len(lines[start].lstrip())
+    end = start + 1
+    while end < len(lines):
+        body = lines[end].strip()
+        if body and len(lines[end]) - len(lines[end].lstrip()) <= depth and body[0] not in "})]{":
+            break
+        end += 1
+    return [line.rstrip() for line in lines[start:end] if line.strip()]
+
+
+def find_moved(git, entry, wiki_rel):
+    """The one tracked file that now defines the entry's symbol (or carries its file name), or None."""
+    name = symbol_name(entry.symbol) if entry.symbol else ""
+    base = posixpath.basename(entry.path)
+    if name:
+        rc, out = git.run("grep", "-lzE", "-e", "^[ \t]*" + _DEFINES + re.escape(name) + "($|[^A-Za-z0-9_])",
+                          "--", ".", ":(exclude)" + wiki_rel)
+    else:
+        rc, out = git.run("ls-files", "-z", "--", base, "*/" + base)
+    found = [p for p in out.split("\0") if p and p != entry.path] if rc == 0 else []
+    same = [p for p in found if posixpath.basename(p) == base]
+    found = same if len(same) == 1 else found
+    return found[0] if len(found) == 1 else None
+
+
+def resolve_entry(git_factory, entry, code_root, main_ref, wiki_rel):
+    """(state, pointer) for showing a bullet now. The checkout is what the agent works in, so it is read
+    first, without Git; `git_factory` is only called when the bullet does not hold there.
+
+    `ok` holds. `moved`: the symbol or file is now at the returned path. `symbol`: the file is there but
+    the symbol is gone. `gone`: neither was found."""
+    path = posixpath.normpath(entry.path)
+    real = os.path.realpath(os.path.join(code_root, path))
+    inside = real.startswith(os.path.realpath(code_root) + os.sep)
+    if inside and os.path.isfile(real):
+        if not entry.symbol or os.path.getsize(real) > MAX_SYMBOL_FILE_BYTES or has_symbol(wl.read(real), entry.symbol):
+            return "ok", path
+        moved = find_moved(git_factory(), entry, wiki_rel)
+        return ("moved", moved) if moved else ("symbol", path)
+    git = git_factory()
+    if not git.ok:
+        return "ok", entry.pointer   # nothing to check against
+    ref = entry.ref or main_ref
+    commit = git.commit(ref)
+    if inside and commit and blob_at(git, commit, git.project_path(path)):
+        return "ok", "%s:%s" % (ref, path)
+    moved = find_moved(git, entry, wiki_rel)
+    if moved:
+        return "moved", moved
+    return ("gone", entry.pointer) if commit or git.commit("HEAD") else ("ok", entry.pointer)
+
+
+def changed_since_written(section, git, main_ref, page_rel):
+    """[(entry, short sha)] for bullets whose symbol reads differently at `main_ref` than when the bullet
+    was last written. The baseline is the commit `git blame` gives for the bullet's line, or the map's
+    `Checked at` commit; matching either one is enough. Bullets without a symbol are not judged."""
+    commit = git.commit(main_ref)
+    rc, out = git.run("blame", "--line-porcelain", "--", page_rel)
+    if commit is None or rc != 0:
+        return []
+    written = {int(m[2]): m[1] for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$", out, re.M)}
+    result = []
+    for entry in section.entries:
+        base = written.get(entry.lineno, "0" * 40)
+        if entry.ref is not None or not entry.symbol or not symbol_name(entry.symbol) or not base.strip("0"):
+            continue
+        tree_path = git.project_path(entry.path)
+        now = blob_at(git, commit, tree_path)
+        if now is None:
+            continue
+        olds = [blob_at(git, sha, tree_path) for sha in
+                [base] + ([git.commit(section.checked)] if section.checked else []) if sha]
+        olds = [oid for oid in olds if oid]
+        if not olds or now in olds:
+            continue
+        current = definition(blob_text(git, now) or "", entry.symbol)
+        before = [definition(blob_text(git, oid) or "", entry.symbol) for oid in olds]
+        if current is not None and any(before) and current not in before:
+            result.append((entry, base[:9]))
+    return result
+
+
 def audit_section(section, git=None, main_ref=None):
     """[(code, message)] for one parsed map: S18 format errors, W7 missing files, W8 stale symbols.
 
@@ -325,10 +442,9 @@ def audit_section(section, git=None, main_ref=None):
         if oid is None:
             out.append(("W7", "pointer `%s` is not a file at `%s`" % (entry.pointer, where)))
             continue
-        name = symbol_name(entry.symbol) if entry.symbol else ""
-        if name:
+        if entry.symbol:
             content = blob_text(git, oid)
-            if content is not None and not re.search(r"(?<!\w)%s(?!\w)" % re.escape(name), content):
+            if content is not None and not has_symbol(content, entry.symbol):
                 out.append(("W8", "symbol `%s` (looked for `%s`) was not found in `%s` at `%s`"
-                                  % (entry.symbol, name, entry.path, where)))
+                                  % (entry.symbol, symbol_name(entry.symbol), entry.path, where)))
     return out

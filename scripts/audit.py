@@ -323,6 +323,11 @@ def check_map_page(root, name, config, git, findings):
         return
     for code, msg in maplib.audit_section(section, git, config["main_ref"]):
         (findings.err if code.startswith("S") else findings.warn)(code, name, msg)
+    if git is not None and section.usable:
+        for entry, sha in maplib.changed_since_written(section, git, config["main_ref"], wl.wiki_path(root, name, config)):
+            findings.warn("W9", name, "`%s` in `%s` changed since its bullet was written (%s); reword the bullet, or if "
+                          "it still holds put \"Checked at `<sha>`\" on its own line under the map heading"
+                          % (entry.symbol, entry.path, sha))
 
 
 def global_checks(root, config, pages, git, findings):

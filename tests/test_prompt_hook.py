@@ -82,7 +82,7 @@ class HookStdin(unittest.TestCase):
     def test_nonplural_prompts_keep_existing_bytes(self):
         expected = ("<wiki-index-matches>\n"
                     "Wiki pages matching this prompt. Open one before acting; check Git for anything newer.\n"
-                    "- (a) [Other](.claude/memory/other.md) — plain words ready launch rc-2.4.10 DemoThing note\n"
+                    "- [Other](.claude/memory/other.md) — plain words ready launch rc-2.4.10 DemoThing note\n"
                     "</wiki-index-matches>\n")
         for prompt, output in (("ready launch", expected), ("plain words", expected), ("DemoThing", expected),
                                ("nothing relevant here", "")):

@@ -303,6 +303,8 @@ _FOLD = str.maketrans({"ð": "d", "Ð": "d", "þ": "th", "Þ": "th",
 
 def fold(text):
     """Lowercase and fold diacritics so accented and unaccented spellings can match."""
+    if text.isascii():
+        return text.lower()
     t = text.lower().translate(_FOLD)
     t = unicodedata.normalize("NFKD", t)
     return "".join(c for c in t if not unicodedata.combining(c))

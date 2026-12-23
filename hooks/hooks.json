@@ -12,6 +12,8 @@
     ],
     "Stop": [
       {"hooks": [{"type": "command", "command": "python3",
+                  "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/repo_hooks/stop_check.py"], "timeout": 15}]},
+      {"hooks": [{"type": "command", "command": "python3",
                   "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/learn_hook.py"], "timeout": 15}]}
     ]
   }

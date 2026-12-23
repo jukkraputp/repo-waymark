@@ -45,6 +45,7 @@ The audit reports category counts, index integrity, and then findings on topic p
 | `W6` | A status block cites a missing working-tree repository path. |
 | `W7` | A map pointer is not a regular file at `main_ref` (or at its own `ref:`), its ref does not resolve, or `main_ref` does not resolve so plain pointers were not verified. |
 | `W8` | A map pointer carries a line number (`:12`), or its symbol's last segment is not found as a whole word in the file. |
+| `W9` | The symbol of a map bullet reads differently at `main_ref` than when the bullet was last written (by `git blame`) and at the map's optional ``Checked at `<sha>` `` commit. Bullets without a symbol are not judged. |
 | `G1` | A topic page has a broken relative Markdown link. |
 | `G2` | A value matched by the configured release tag pattern has no corresponding Git tag. |
 | `GIT` | Git checks were unavailable. An explicit `--no-git` run instead reports the skip directly. Format checks that need no Git (`S6` backticked refs, `S7` date and evidence pointer, `S8` dated child bullets with `@`, `S9` the `<ref>:<path>` shape, and the `W2` void or stale marker) still run; SHA, ref, tag, and ancestry checks do not. |

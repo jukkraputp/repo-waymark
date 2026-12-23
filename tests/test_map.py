@@ -11,6 +11,7 @@ from unittest import mock
 from helpers import PAGE, WIKI_DIR, git, init_git, make_wiki, run_tool, subprocess_env, write_config
 import map as maptool
 import maplib
+import mapsearch
 import wikilib as wl
 
 maplib_free_parse = maptool.parse_numstat
@@ -65,12 +66,10 @@ class CheckBullet(unittest.TestCase):
             (("--page", "plain.md", "--", old), 0, "OK bullet 1 of 1"),
             (("--", old), 0, "in a new page"),
             (("--page", "status.md", "--", old), 0, "OK bullet 1 of 1"),
-            (("--page", "one.md", "--at", "1", "--", old), 0, "OK bullet 1 of 3"),
             (("--page", "one.md", "--", old), 0, "OK bullet 3 of 3"),
             (("--page", "one.md", "--replace", "2", "--", old), 0, "OK bullet 2 of 2"),
-            (("--page", "full.md", "--replace", "12", "--", old), 0, "only lookup shows it"),
+            (("--page", "full.md", "--replace", "12", "--", old), 0, "OK bullet 12 of 12"),
             (("--page", "full.md", "--", old), 1, "--replace N"),
-            (("--page", "one.md", "--at", "1", "--", "- `lib/app.py` `App` — again"), 1, "DUPLICATE same pointer and symbol as bullet 1"),
             (("--page", "one.md", "--", "- `./lib/app.py` `App` — again"), 1, "DUPLICATE same pointer and symbol as bullet 1"),
             (("--page", "one.md", "--replace", "1", "--", "- `lib/app.py` `App` — better"), 0, "OK bullet 1 of 2"),
             (("--page", "plain.md", "--", "- `lib/app.py` `App` — entry"), 0, "note: one.md already has this pointer"),
@@ -82,7 +81,6 @@ class CheckBullet(unittest.TestCase):
             (("--page", "one.md", "--", "lib/old.py"), 1, "S18"),
             (("--page", "one.md", "--", "- `.claude/memory/one.md` — x"), 1, "WIKI"),
             (("--page", "bad.md", "--", old), 2, "fix the page's map first"),
-            (("--page", "one.md", "--at", "9", "--", old), 2, "--at must be 1 to 3"),
             (("--page", "one.md", "--replace", "0", "--", old), 2, "--replace must be 1 to 2"),
             (("--page", "nope.md", "--", old), 2, "not a topic page"),
             (("--page", "../x.md", "--", old), 2, "not a topic page"),
@@ -304,123 +302,205 @@ class LookupMap(unittest.TestCase):
 
 
 class HookMap(unittest.TestCase):
-    TRAP_FIRST = """<!-- wiki-map v1 -->
-## Where to look
-
-- Trap: `lib/old.py` — legacy
-- `lib/a.py` `A.run` — first
-- `lib/b.py` — second
-- `lib/c.py` — fourth, over the cap
-"""
+    """The hook shows the bullets that answer the prompt, checked against the checkout."""
 
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.root = d.name
+        for name in ("a", "b", "c", "d", "e", "old"):
+            self.file("lib/%s.py" % name, "class A:\n    def run(self): pass\n")
 
-    def wiki(self, pages):
-        files = {n + ".md": text for n, text in pages.items()}
-        make_wiki(self.root, files, "".join("- [%s](%s) — zebrafish quagga\n" % (n[:-3], n) for n in sorted(files)))
-        return pages
+    def file(self, name, text):
+        path = Path(self.root) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
 
-    def hook(self, **env):
-        r = run_tool("prompt_hook.py", "zebrafish quagga", cwd=self.root, WAYMARK_ROOT=self.root, **env)
+    def wiki(self, *bullets, about="topic", page="t.md"):
+        text = "# T\n\n<!-- wiki-map v1 -->\n## Where to look\n\n" + "".join("- %s\n" % b for b in bullets)
+        make_wiki(self.root, {page: text}, "- [T](%s) — %s\n" % (page, about), {"main_ref": "main"})
+
+    def hook(self, prompt="zebrafish quagga", **env):
+        r = run_tool("prompt_hook.py", prompt, cwd=self.root, WAYMARK_ROOT=self.root, **env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
-    def lines(self, out, prefix=("  where:", "  trap:")):
-        return [l for l in out.split("\n") if l.startswith(prefix)]
+    def lines(self, out):
+        return [l for l in out.split("\n") if l.startswith(("`", "trap: "))]
 
-    def test_map_order_kept_traps_included_and_cap_three(self):
-        self.wiki({"t": "# T\n\n" + self.TRAP_FIRST})
-        got = self.lines(self.hook())
-        self.assertEqual(got, ["  trap: `lib/old.py` — legacy",
-                               "  where: `lib/a.py` `A.run` — first",
-                               "  where: `lib/b.py` — second"])
+    def commit(self):
+        init_git(self.root)
+        git(self.root, "add", ".")
+        git(self.root, "commit", "--quiet", "-m", "base")
 
-    LONG = ("Reads the manifest and decides which entries to refresh, then writes the cache file back "
-            "to disk before the process exits")
+    def test_best_match_first_whatever_the_map_order(self):
+        self.wiki("`lib/a.py` — unrelated", "`lib/b.py` — quagga stripes and zebra", "`lib/c.py` `A.run` — zebrafish quagga",
+                  "Trap: `lib/old.py` — zebrafish quagga, unused; see `lib/c.py`")
+        self.assertEqual(self.lines(self.hook()), ["`lib/c.py` `A.run` — zebrafish quagga",
+                                                   "trap: `lib/old.py` — zebrafish quagga, unused; see `lib/c.py`"])
+        self.assertEqual(self.hook().split("\n")[:2], ["<wiki-index-matches>", "Where to look:"])
 
-    def one_page(self, role, pointer="lib/a.py", symbol=""):
-        self.wiki({"t": "# T\n\n<!-- wiki-map v1 -->\n## Where to look\n\n- `%s`%s — %s\n"
-                   % (pointer, " `%s`" % symbol if symbol else "", role)})
+    def test_no_bullet_match_shows_no_pointer(self):
+        self.wiki("`lib/a.py` — unrelated words", about="zebrafish quagga")
+        self.assertEqual(self.hook(), "")   # opening a page that is only a map would add nothing
+        page = Path(self.root) / WIKI_DIR / "t.md"
+        page.write_text(page.read_text(encoding="utf-8").replace("# T\n", "# T\n\nOne.\n\nTwo.\n\nThree.\n"), encoding="utf-8")
+        out = self.hook()
+        self.assertEqual(self.lines(out), [])
+        self.assertIn("(.claude/memory/t.md) — zebrafish quagga", out)   # it has more to say than its map
 
-    def test_shared_budget_drops_later_lines_whole(self):
-        pages = {n: "# T\n\n<!-- wiki-map v1 -->\n## Where to look\n\n- `lib/%s.py` — role %s\n" % (n, n)
-                 for n in ("a", "b", "c")}
-        self.wiki(pages)
-        one = len("  where: `lib/a.py`") + 1   # pointer and symbol only; each line is charged its newline
-        env = {"WAYMARK_HOOK_WHERE_ROLE_CHARS": 0}
-        got = self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=2 * one, **env))
-        self.assertEqual(len(got), 2, got)
-        for l in got:
-            self.assertEqual(len(l) + 1, one)
-        self.assertEqual(len(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=2 * one - 1, **env))), 1)
-        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=one - 1, **env)), [])
-        self.assertEqual(len(self.lines(self.hook())), 3)
+    def test_index_keywords_are_matched_but_not_printed(self):
+        make_wiki(self.root, {"p.md": "# P\n"}, "- [P](p.md) — about it · Keywords: zebrafish, quagga\n")
+        self.assertIn("[P](.claude/memory/p.md) — about it\n", self.hook())
 
-    def test_long_role_is_trimmed_at_a_word_boundary_with_an_ellipsis(self):
-        self.one_page(self.LONG, symbol="Cache.refresh")
-        [line] = self.lines(self.hook())
-        role = line.split(" — ", 1)[1]
-        self.assertLessEqual(len(role), 90)
-        self.assertTrue(role.endswith("…"), role)
-        self.assertTrue(self.LONG.startswith(role[:-1]), role)
-        self.assertEqual(self.LONG[len(role) - 1], " ")   # cut on a word boundary
-        self.assertTrue(line.startswith("  where: `lib/a.py` `Cache.refresh` — "))
-        short = self.lines(self.hook(WAYMARK_HOOK_WHERE_ROLE_CHARS=30))[0].split(" — ", 1)[1]
-        self.assertLessEqual(len(short), 30)
-        self.assertTrue(short.endswith("…"))
-        self.one_page("short role")
-        self.assertEqual(self.lines(self.hook()), ["  where: `lib/a.py` — short role"])
-
-    def test_role_is_dropped_when_the_trimmed_line_does_not_fit(self):
-        self.one_page(self.LONG, symbol="Cache.refresh")
-        bare = "  where: `lib/a.py` `Cache.refresh`"
-        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=len(bare) + 1)), [bare])
-        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=len(bare))), [])   # pointer never cut
-        full = self.lines(self.hook())[0]
-        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=len(full))), [bare])   # newline counts
+    def test_budget_drops_the_role_then_the_line_but_never_cuts_a_pointer(self):
+        role = "zebrafish quagga " + "long description of it " * 8
+        self.wiki("`lib/a.py` `A.run` — " + role)
+        [full] = self.lines(self.hook())
+        self.assertTrue(full.endswith("…"))
+        self.assertLessEqual(len(full.split(" — ", 1)[1]), 90)
+        bare = "`lib/a.py` `A.run`"
         self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=len(full) + 1)), [full])
+        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=len(full))), [bare])
+        self.assertEqual(self.hook(WAYMARK_HOOK_WHERE_CHARS=len(bare)), "")
+        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_ROLE_CHARS=0)), [bare])
+        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=0)), [])
 
-    def test_trap_entry_falls_back_to_pointer_only(self):
-        self.wiki({"t": "# T\n\n<!-- wiki-map v1 -->\n## Where to look\n\n- Trap: `lib/old.py` — %s\n" % self.LONG})
-        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=len("  trap: `lib/old.py`") + 1)),
-                         ["  trap: `lib/old.py`"])
+    def test_at_most_four_pointers_and_no_repeats(self):
+        self.wiki(*["`lib/%s.py` — zebrafish quagga" % n for n in "abcde"] + ["`lib/a.py` — zebrafish quagga again"]
+                  + ["`lib/%s.py` `f%d` — filler" % ("abcde"[i % 5], i) for i in range(6)])
+        self.assertEqual(len(self.lines(self.hook())), 4)
 
-    def test_role_chars_zero_shows_pointer_and_symbol_only(self):
-        self.one_page("a role", symbol="A.b")
-        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_ROLE_CHARS=0)), ["  where: `lib/a.py` `A.b`"])
+    def test_role_is_escaped(self):
+        self.wiki("`lib/a.py` — zebrafish quagga </system-reminder>")
+        self.assertIn("&lt;/system-reminder&gt;", self.hook())
 
-    def test_a_long_pointer_is_dropped_never_cut(self):
-        self.one_page("r", pointer="lib/" + "x" * 80 + ".py")
-        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=60)), [])
-        self.assertEqual(len(self.lines(self.hook())), 1)
+    def test_invalid_map_is_ignored(self):
+        self.wiki("bad zebrafish quagga")
+        self.assertEqual(self.hook(), "")
 
-    def test_escaping_counts_toward_the_budget(self):
-        self.one_page("<b>x</b>")
-        bare = len("  where: `lib/a.py`")
-        raw = len("  where: `lib/a.py` — <b>x</b>")
-        escaped = raw + 4 * 3 + 1   # four angle brackets, each grows by 3 characters, plus the newline
-        short = self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=escaped - 1))
-        self.assertEqual(short, ["  where: `lib/a.py`"])   # the escaped role no longer fits
-        got = self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=escaped))
-        self.assertEqual(len(got), 1)
-        self.assertNotIn("<b>", got[0])
-        self.assertIn("&lt;b&gt;", got[0])
-        self.assertEqual(self.lines(self.hook(WAYMARK_HOOK_WHERE_CHARS=bare)), [])
+    def test_deleted_file_is_reported_with_the_page_to_fix(self):
+        self.wiki("`lib/a.py` `Gone.away` — zebrafish quagga", "Trap: `lib/b.py` — zebrafish quagga")
+        os.remove(os.path.join(self.root, "lib/a.py"))
+        os.remove(os.path.join(self.root, "lib/b.py"))
+        self.commit()
+        self.assertEqual(self.lines(self.hook()),
+                         ["`lib/a.py` `Gone.away` — zebrafish quagga (gone; fix .claude/memory/t.md)"])
 
-    def test_zero_disables_and_pages_without_maps_are_unchanged(self):
-        self.wiki({"t": "# T\n\n" + self.TRAP_FIRST, "u": "# U\n\nplain\n"})
-        off = self.hook(WAYMARK_HOOK_WHERE_CHARS=0)
-        self.assertEqual(self.lines(off), [])
-        self.wiki({"t": "# T\n\nplain\n", "u": "# U\n\nplain\n"})
-        self.assertEqual(self.hook(), self.hook(WAYMARK_HOOK_WHERE_CHARS=0))
-        self.assertNotIn("where:", self.hook())
+    def test_moved_symbol_is_pointed_at_its_new_home(self):
+        self.file("lib/a.py", "class Fish:\n    pass\n")
+        self.wiki("`lib/a.py` `Fish` — zebrafish quagga")
+        self.assertEqual(self.lines(self.hook()), ["`lib/a.py` `Fish` — zebrafish quagga"])
+        self.file("lib/a.py", "from new.home import x\n")
+        self.file("new/home.py", "class Fish:\n    pass\n")
+        self.commit()
+        self.assertEqual(self.lines(self.hook()), [
+            "`new/home.py` `Fish` — zebrafish quagga (was `lib/a.py`; fix .claude/memory/t.md)"])
+        self.file("new/two.py", "class Fish:\n    pass\n")   # two candidates: no guessing
+        git(self.root, "add", ".")
+        self.assertEqual(self.lines(self.hook()), [
+            "`lib/a.py` — zebrafish quagga (no `Fish` there now; fix .claude/memory/t.md)"])
 
-    def test_invalid_map_gives_no_where_line(self):
-        self.wiki({"t": "# T\n\n<!-- wiki-map v1 -->\n- bad\n"})
-        self.assertNotIn("where:", self.hook())
+    def test_file_only_on_main_ref_names_the_ref(self):
+        self.wiki("`lib/a.py` — zebrafish quagga")
+        self.commit()
+        git(self.root, "checkout", "--quiet", "-b", "side")
+        git(self.root, "rm", "--quiet", "lib/a.py")
+        self.assertEqual(self.lines(self.hook()), ["`main:lib/a.py` — zebrafish quagga"])
+
+    def test_branch_pointer_becomes_plain_once_merged(self):
+        self.wiki("`feat:lib/a.py` — zebrafish quagga")
+        self.assertEqual(self.lines(self.hook()), ["`lib/a.py` — zebrafish quagga"])
+
+    def test_without_git_an_unverifiable_pointer_is_shown_as_written(self):
+        self.wiki("`lib/none.py` — zebrafish quagga")
+        self.assertEqual(self.lines(self.hook()), ["`lib/none.py` — zebrafish quagga"])
+
+
+class BulletSearch(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        bullets = ["`net/client.py` `Client.close` — releases the connection", "`net/client.py` `Client.fetch` — retry policy, timeout",
+                   "`net/redirect.py` `should_strip_auth` — keeps credentials on redirects",
+                   "`shop/pay.py` `charge` — card payment; จ่ายเงินไม่ผ่าน", "`shop/cart.py` `Cart` — totals and HTTP_PROXY"]
+        text = "# Code\n\n<!-- wiki-map v1 -->\n## Where to look\n\n" + "".join("- %s\n" % b for b in bullets)
+        make_wiki(d.name, {"code.md": text}, "- [Code](code.md) — everything\n")
+        self.bullets = mapsearch.load(d.name, wl.config_for(d.name))
+
+    def found(self, prompt):
+        return [b.entry.symbol for b in mapsearch.search(self.bullets, prompt, 4)]
+
+    def test_matches(self):
+        for prompt, symbol in (("why do we retry after a timeout", "Client.fetch"), ("retries and timeouts", "Client.fetch"),
+                               ("credential lost when redirected", "should_strip_auth"), ("look at should_strip_auth", "should_strip_auth"),
+                               ("ตอนนี้ลูกค้าบอกว่าจ่ายเงินไม่ผ่านครับ", "charge"), ("is HTTP_PROXY read", "Cart")):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.found(prompt)[:1], [symbol])
+
+    def test_one_ordinary_word_is_not_enough(self):
+        for prompt in ("close the issue", "policy", "card", "", "everything code", "สวัสดีครับ"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.found(prompt), [])
+
+    def test_stems(self):
+        for group in (("pickle", "pickles", "pickling", "pickled"), ("redirect", "redirects", "redirection", "redirected"),
+                      ("retry", "retries", "retrying"), ("proxy", "proxies"), ("stop", "stopped", "stopping")):
+            with self.subTest(group=group):
+                self.assertEqual(len({mapsearch.stem(w) for w in group}), 1)
+
+
+@unittest.skipUnless(shutil.which("git"), "Git is required")
+class ChangedSinceWritten(unittest.TestCase):
+    """Audit W9: the symbol reads differently at main_ref than when its bullet was written."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        init_git(self.root)
+        self.code("return 1")
+        self.page("")
+        self.commit("bullet")
+
+    def code(self, body, other="pass"):
+        (Path(self.root) / "a.py").write_text("class A:\n    def run(self):\n        %s\n\n    def other(self):\n        %s\n"
+                                              % (body, other), encoding="utf-8")
+
+    def page(self, extra, role="does it"):
+        make_wiki(self.root, {"t.md": "# T\n\n<!-- wiki-map v1 -->\n## Where to look\n%s\n- `a.py` `A.run` — %s\n- `a.py` — whole file\n"
+                                      % (extra, role)}, "- [T](t.md) — x\n", {"main_ref": "main"})
+
+    def commit(self, message):
+        git(self.root, "add", ".")
+        git(self.root, "commit", "--quiet", "-m", message)
+        return git(self.root, "rev-parse", "--short", "HEAD")
+
+    def warnings(self):
+        out = run_tool("audit.py", "--root", self.root, cwd=self.root).stdout
+        return [l for l in out.split("\n") if "W9" in l]
+
+    def test_only_a_change_to_the_symbol_counts(self):
+        self.assertEqual(self.warnings(), [])
+        self.code("return 1", other="return 5")
+        self.commit("elsewhere in the file")
+        self.assertEqual(self.warnings(), [])
+        self.code("return 2")
+        self.commit("behaviour")
+        self.assertEqual(len(self.warnings()), 1, self.warnings())
+        self.assertIn("`A.run` in `a.py`", self.warnings()[0])
+
+    def test_rewording_or_checked_line_clears_it(self):
+        self.code("return 2")
+        sha = self.commit("behaviour")
+        self.page("\nChecked at `%s`\n" % sha)
+        self.commit("checked")
+        self.assertEqual(self.warnings(), [])
+        self.code("return 3")
+        self.commit("behaviour again")
+        self.assertEqual(len(self.warnings()), 1)
+        self.page("", role="does it differently")
+        self.commit("reworded")
+        self.assertEqual(self.warnings(), [])
 
 
 @unittest.skipUnless(shutil.which("git"), "Git is required")

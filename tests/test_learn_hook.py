@@ -82,9 +82,9 @@ class LearnHook(unittest.TestCase):
         self.read("answer.py")
         reason = self.stop()
         self.assertIn("took 8 searches and reads", reason)
-        self.assertIn("in no map: `src/answer.py`, `src/wrong.py`", reason)
-        self.assertIn("already mapped: `src/mapped.py` (net.md)", reason)
-        self.assertIn("prompt_hook.py 'WORDS THE USER USED'", reason)
+        self.assertIn("not in the wiki: `src/answer.py`, `src/wrong.py`", reason)
+        self.assertIn("in the wiki: `src/mapped.py` (net.md)", reason)
+        self.assertIn("prompt_hook.py 'REQUEST IN THE WORDS OF THE USER'", reason)
         self.assertNotIn("&lt;", reason)   # nothing in the instructions themselves needs escaping
 
     def test_short_search_is_silent(self):
@@ -121,7 +121,7 @@ class LearnHook(unittest.TestCase):
     def test_searching_a_code_folder_counts_without_offering_the_folder(self):
         self.search(6, path=os.path.join(self.root, "src"))
         self.read("answer.py")
-        self.assertIn("in no map: `src/answer.py`\n", self.stop())
+        self.assertIn("not in the wiki: `src/answer.py`\n", self.stop())
 
     def test_heredoc_writes_do_not_count(self):
         self.search(1)
@@ -159,7 +159,7 @@ class LearnHook(unittest.TestCase):
         self.search(6)
         self.read("wrong.py")
         self.tool("Edit", file_path=os.path.join(self.root, "src/answer.py"))
-        self.assertIn("in no map: `src/answer.py`, `src/wrong.py`", self.stop())
+        self.assertIn("not in the wiki: `src/answer.py`, `src/wrong.py`", self.stop())
 
     def test_wiki_and_outside_reads_do_not_count_as_files(self):
         self.search(6)

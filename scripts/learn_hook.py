@@ -195,33 +195,24 @@ def tool_command(root, script):
 
 
 def build_reason(effort, unmapped, mapped, root, wiki_rel):
-    lookup, check, status, audit, hint = (tool_command(root, s) for s in (
-        "lookup.py", "map.py", "status.py", "audit.py", "prompt_hook.py"))
-    lines = ["Repo wiki upkeep: finding the code for this request took %d searches and reads. If a "
-             "\"Where to look\" pointer would have led straight there, record it now in `%s/`; the "
-             "next session starts from it." % (effort, wiki_rel)]
+    """The request to Claude. It is paid for in tokens each time, so it says each thing once."""
+    hint, check = tool_command(root, "prompt_hook.py"), tool_command(root, "map.py")
+    lines = ["Repo wiki: finding the code took %d searches and reads. Save the pointer that would have skipped them."
+             % effort]
     if unmapped:
-        lines.append("Opened, and in no map: " + ", ".join("`%s`" % p for p in unmapped))
+        lines.append("Opened, not in the wiki: " + ", ".join("`%s`" % p for p in unmapped))
     if mapped:
-        lines.append("Opened, and already mapped: "
-                     + ", ".join("`%s` (%s)" % (p, page) for p, page in mapped))
+        lines.append("Opened, in the wiki: " + ", ".join("`%s` (%s)" % (p, page) for p, page in mapped))
     lines += [
-        "1. Run `%s --deep -- 'WORDS THE USER USED'` to find the topic page." % lookup,
-        "2. Pick at most 3 changes: a bullet for the file that held the answer; a `Trap: ` bullet, "
-        "only for a file you opened in this session and that misled you; or a new page from "
-        "`%s template` when no topic fits." % check,
-        "3. The prompt hook shows only a page's first 3 bullets, so choose the position. Validate "
-        "each bullet first with `%s check --page PAGE.md --at N -- '- `path` `Symbol` — role'` "
-        "(`--replace N` when the map is full) and drop any that fails." % check,
-        "4. Edit the page. On a page with a status block also run `%s sync PAGE.md`." % status,
-        "5. Run `%s 'WORDS THE USER USED'`. A pointer helps only if its page is listed there: if it is "
-        "not, add the words it lacks to the page's `Keywords` (on its index line when it has no "
-        "status block) and run it again." % hint,
-        "6. Run `%s` and fix what you caused." % audit,
-        "Change nothing if the files matter only to this request, one obvious search finds them, or "
-        "you are unsure. Do not commit or push for this unless the user asked for a commit. Do not "
-        "repeat your answer: finish with one line naming what you added and to which page, or that "
-        "nothing was worth adding.",
+        "1. `%s 'REQUEST IN THE WORDS OF THE USER'` prints what the next session will get. Stop if it already "
+        "gives the answer." % hint,
+        "2. Add or reword at most 3 bullets in the `%s/` page of that topic: - `path` `Symbol` — role. Write the "
+        "role as search words, not prose: what it does, then the words the user used, in their language. Start "
+        "with `Trap: ` only for a file you opened here and that misled you. No page fits: `%s template`."
+        % (wiki_rel, check),
+        "3. Test each with `%s check --page PAGE.md -- 'BULLET'`, then repeat step 1 until it gives the answer." % check,
+        "Skip it all if this was a one-off or you are unsure. Do not commit. Do not repeat your answer; end with "
+        "one line: what you added, or that nothing was worth adding.",
     ]
     # Paths come from the repository: keep them from imitating harness tags.
     return "\n".join(lines).replace("<", "&lt;").replace(">", "&gt;")

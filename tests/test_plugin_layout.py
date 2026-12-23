@@ -66,10 +66,10 @@ class PluginLayout(unittest.TestCase):
     def test_learn_hook_is_registered(self):
         hooks = read_json("hooks/hooks.json")["hooks"]
         self.assertEqual(set(hooks), {"UserPromptSubmit", "PostToolUse", "Stop"})
-        for event in ("PostToolUse", "Stop"):
-            hook = hooks[event][0]["hooks"][0]
-            self.assertEqual((hook["command"], hook["args"]),
-                             ("python3", ["${CLAUDE_PLUGIN_ROOT}/scripts/learn_hook.py"]))
+        scripts = {event: [group["hooks"][0]["args"][0].partition("/scripts/")[2] for group in groups]
+                   for event, groups in hooks.items()}
+        self.assertEqual(scripts, {"UserPromptSubmit": ["prompt_hook.py"], "PostToolUse": ["learn_hook.py"],
+                                   "Stop": ["repo_hooks/stop_check.py", "learn_hook.py"]})
         for tool in ("Read", "Grep", "Glob", "Bash", "Edit", "Write"):
             self.assertRegex(tool, "^(?:%s)$" % hooks["PostToolUse"][0]["matcher"])
 
