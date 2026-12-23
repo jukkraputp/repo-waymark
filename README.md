@@ -268,13 +268,14 @@ Whether the hook shows the right pointer can be measured without a model, so `be
 |---|---|---|
 | Questions: right pointer shown | 2 of 24 | 22 of 24 |
 | Questions: right pointer first | 1 of 24 | 19 of 24 |
-| Commit subjects: right pointer shown | 9 of 200 | 72 of 200 |
+| Commit subjects: right pointer shown | 12 of 200 | 76 of 200 |
 | Everyday prompts that printed something | 0 of 25 | 0 of 25 |
 | Mean tokens per question (characters / 4) | 36 | 57 |
-| Time per prompt | 35 ms | 41 ms |
+| Time per prompt | 33 ms | 48 ms |
 
 - The questions were written before the search was changed and scored after tuning on 24 others, but one author wrote them and the wiki, so they share vocabulary.
-- The commit subjects are the harder and more independent test: real messages by many people, where the answer is a function the commit changed. Many carry no information about the code. Half of them were seen while two thresholds were set.
+- The commit subjects are the harder and more independent test: real messages by many people, where the answer is a function or method the commit changed. Many carry no information about the code. Some of them were seen while two thresholds were set.
+- A trap, or a pointer the hook marks as gone, does not count as right. The clone is only read.
 - This measures what the hook prints. How many tokens a whole session saves needs a new run of the navigation benchmark above.
 
 ## Limits

@@ -9,6 +9,7 @@ import os
 import posixpath
 import re
 import sys
+import unicodedata
 from functools import lru_cache
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -29,9 +30,15 @@ handled handling""".split())
 _TOKEN = re.compile(r"[a-z]+|[0-9]{2,}")
 _CAMEL = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::|#)[A-Za-z_][A-Za-z0-9_]*)*")
-# Runs of letters outside the Latin range, such as Thai or Japanese, which put no spaces between words.
-_FOREIGN = re.compile(r"[^\W\d_a-zA-Z\u00c0-\u024f](?:[^\s,;.()`\"'/·|a-zA-Z0-9]*[^\s,;.()`\"'/·|a-zA-Z0-9])?")
-
+MAX_FOREIGN_CHARS = 8000
+MIN_PHRASE = 4
+# Thai words that ask, rather than say what about. They are cut from both ends of a phrase.
+_THAI_FILLER = sorted("""ช่วย หน่อย ครับ คับ ค่ะ คะ นะ จ้า ให้ แก้ แก้ไข ดู ที ด้วย ไหม มั้ย อยาก อยากให้ ต้องการ ทำ เลย แล้ว ยังไง
+อย่างไร อะไร ทำไม ตรงไหน ที่ไหน ไหน ไฟล์ โค้ด บั๊ก บัก ปัญหา เพิ่ม ลบ เช็ค เช็ก ตรวจ หา เปลี่ยน ตอนนี้ ผม เรา ของ และ หรือ ที่ มี เป็น อยู่ ได้ ไม่ได้
+นี้ นั้น อัน ตัว บอกว่า ว่า เมื่อ ถ้า จะ กับ ใน จาก ลอง ต่อ สรุป เขียน อธิบาย""".split(), key=len, reverse=True)
+# Talk about the repository itself. The words count only for bullets that use the same phrase.
+_WORKFLOW = re.compile(r"\b(?:pull|merge|change|feature)\s+requests?\b|\bmerge\s+conflicts?\b|\bcommit\s+messages?\b"
+                       r"|\brelease\s+notes?\b|\bcode\s+reviews?\b|\bgit\s+[a-z]+\b", re.I)
 
 @lru_cache(maxsize=None)
 def stem(word):
@@ -60,22 +67,51 @@ def terms(text):
             if (len(w) >= 3 or w.isdigit()) and w not in STOP}
 
 
+def _trim_filler(run):
+    changed = True
+    while changed:
+        changed = False
+        for word in _THAI_FILLER:
+            if run.startswith(word):
+                run, changed = run[len(word):], True
+            if run.endswith(word):
+                run, changed = run[:-len(word)], True
+    return run
+
+
 def foreign(text):
-    return {m for m in _FOREIGN.findall(text.lower()) if len(m) >= 3}
+    """Phrases in scripts outside the Latin range, such as Thai, which put no spaces between words: runs of
+    letters and their marks, without the filler around them."""
+    if text.isascii():
+        return set()
+    runs, run = [], []
+    for char in text[:MAX_FOREIGN_CHARS] + " ":
+        if char > "\u024f" and unicodedata.category(char)[0] in "LM":
+            run.append(char.lower())
+        elif run:
+            runs.append("".join(run))
+            run = []
+    return {p for p in map(_trim_filler, runs) if len(p) >= MIN_PHRASE}
 
 
 def exact_names(text):
-    """Folded identifier-shaped tokens of the text: snake_case, camelCase, dotted and ALL_CAPS names."""
+    """Folded identifier-shaped tokens of the text: snake_case, camelCase and ALL_CAPS names, and qualified
+    names such as `Git.run` with every shorter form that keeps an owner. File names are left out."""
     out = set()
     for token in _IDENT.findall(text):
-        for name in {token, re.split(r"\.|::|#", token)[-1]}:
-            if len(name) >= 4 and ("_" in name.strip("_") or re.search(r"[a-z][A-Z]", name)):
-                out.add(name.lower())
+        if wl.FILE_EXT.search(token):
+            continue
+        parts = re.split(r"\.|::|#", token)
+        out.update(".".join(parts[i:]).lower() for i in range(len(parts) - 1))
+        name = parts[-1]
+        if len(name) >= 4 and ("_" in name.strip("_") or re.search(r"[a-z][A-Z]", name)):
+            out.add(name.lower())
     return out
 
 
 class Bullet(object):
-    __slots__ = ("page", "entry", "weights", "own", "names", "phrases", "file", "score")
+    __slots__ = ("page", "entry", "weights", "own", "names", "phrases", "page_phrases", "file", "text",
+                 "score")
 
     def __init__(self, page, entry, page_terms, page_phrases):
         self.page, self.entry, self.score = page, entry, 0.0
@@ -90,7 +126,8 @@ class Bullet(object):
         self.own = frozenset(own)
         self.file = posixpath.basename(entry.path).lower()
         self.names = exact_names(symbol + " " + entry.role)
-        self.phrases = foreign(entry.role) | page_phrases
+        self.phrases, self.page_phrases = foreign(entry.role), page_phrases
+        self.text = (symbol + " " + entry.role).lower()
 
 
 def load(root, cfg):
@@ -122,16 +159,23 @@ def load(root, cfg):
     return bullets
 
 
-def search(bullets, prompt, limit):
+def _overlap(phrases, prompt_phrases):
+    """How many phrases hold, or are held by, a phrase of the prompt."""
+    return sum(1 for p in phrases if any(p in q or q in p for q in prompt_phrases))
+
+
+def search(bullets, prompt, limit, usable=None):
     """The best bullets for the prompt, best first; empty when nothing matches well enough.
 
     A bullet needs two matching words, one of them its own, or one exact identifier, or one phrase in
     a script without word spaces. One ordinary word is never enough: `close the issue` is not about
-    `Response.close`. Each pointer and symbol is returned once."""
-    wanted = terms(prompt)
+    `Response.close`. Each pointer and symbol is returned once. `usable` may reject a bullet, best first,
+    before the cutoff is taken from the best one left."""
+    known = [b.text for b in bullets]
+    wanted = terms(_WORKFLOW.sub(lambda m: m[0] if any(m[0].lower() in text for text in known) else " ", prompt))
     names = exact_names(prompt)
-    lowered = prompt.lower()
-    files = set(re.findall(r"[\w-]+\.[a-z]{1,5}\b", lowered))
+    phrases = foreign(prompt)
+    files = set(re.findall(r"[\w-]+\.[a-z]{1,5}\b", prompt.lower()))
     if not bullets or limit <= 0 or len(prompt) > 200000:
         return []
     vocabulary = {}
@@ -160,16 +204,19 @@ def search(bullets, prompt, limit):
                 matched += 1
                 own += best[1] in b.own
         exact = len(names & b.names)
-        phrases = sum(1 for p in b.phrases if p in lowered)
-        score = score / unit + 1.5 * exact + 1.0 * phrases + (1.0 if b.file in files else 0)
-        if exact or phrases or (matched >= 2 and own and score >= MIN_SCORE):
+        said = _overlap(b.phrases, phrases)
+        score = (score / unit + 1.5 * exact + said + PAGE * bool(_overlap(b.page_phrases, phrases))
+                 + (1.0 if b.file in files else 0))
+        if exact or said or (matched >= 2 and own and score >= MIN_SCORE):
             b.score = score
             found.append(b)
     found.sort(key=lambda b: -b.score)
     out, seen = [], set()
     for b in found:
         key = (b.entry.ref, posixpath.normpath(b.entry.path), b.entry.symbol)
-        if key in seen or b.score < KEEP * found[0].score:
+        if out and b.score < KEEP * out[0].score:
+            break
+        if key in seen or (usable and not usable(b)):
             continue
         seen.add(key)
         out.append(b)

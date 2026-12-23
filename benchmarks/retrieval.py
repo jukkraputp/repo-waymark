@@ -4,15 +4,16 @@
     git clone https://github.com/psf/requests /tmp/requests
     python3 benchmarks/retrieval.py /tmp/requests [--hook PATH/prompt_hook.py] [--set dev|test] [--misses]
 
-Writes the benchmark wiki into the clone's `.claude/memory` (use a throwaway clone) and runs the hook on:
+The clone is only read: the benchmark wiki lives in a temporary directory. Runs the hook on:
 
 - questions written for this benchmark, each with the pointers that answer it (`--set` picks the tuning or
   the held-out half);
-- up to 200 real commit subjects from the clone's history, where the answer is any mapped function that
-  the commit changed. Nobody wrote these for a benchmark, and many say nothing ("Use BytesIO for bytes.");
+- up to 200 real commit subjects from the clone's history, where the answer is any mapped function or
+  method, by its full name, that the commit changed. Nobody wrote these for a benchmark, and many say nothing ("Use BytesIO for bytes.");
 - everyday prompts that must print nothing.
 
-Prints pointers shown, right pointer first, tokens (characters / 4) and false alarms. `--hook` compares
+Prints pointers shown, right pointer first, tokens (characters / 4) and false alarms. A trap, or a pointer
+the hook marks as gone, does not count as right. `--hook` compares
 another version of the hook.
 """
 import argparse
@@ -20,9 +21,9 @@ import ast
 import os
 import random
 import re
-import shutil
 import subprocess
 import sys
+import tempfile
 import warnings
 
 import retrieval_data as data
@@ -30,6 +31,7 @@ import retrieval_data as data
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = "src/requests/"
 POINTER = re.compile(r"`(?:[^`]*/)?([^/`]+)`(?: `([^`]+)`)?")
+UNUSABLE = re.compile(r"\((?:gone|no `[^`]*` there now); fix ")
 UNINFORMATIVE = re.compile(r"(?i)(v?\d|bump|release|merge|revert|update (version|copyright)|pep8|flake|style|typo)")
 
 
@@ -42,7 +44,6 @@ def split_bullet(line):
 
 def write_wiki(root):
     wiki = os.path.join(root, ".claude", "memory")
-    shutil.rmtree(wiki, ignore_errors=True)
     os.makedirs(wiki)
     index = ["# Code", ""]
     for slug, (title, about, keywords, bullets) in data.WIKI.items():
@@ -62,9 +63,18 @@ def git(root, *args):
     return subprocess.run(["git", "-C", root, *args], stdout=subprocess.PIPE, encoding="utf-8", errors="replace").stdout
 
 
+def functions(node, prefix=""):
+    """(qualified name, node) of every function and method."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.ClassDef)):
+            if isinstance(child, ast.FunctionDef):
+                yield prefix + child.name, child
+            yield from functions(child, prefix + child.name + ".")
+
+
 def commit_questions(root):
-    """[(subject, ["file function", ...])] in a fixed random order."""
-    mapped = {(name, symbol.split(".")[-1]) for page in data.WIKI.values()
+    """[(subject, ["file Class.method", ...])] in a fixed random order."""
+    mapped = {(name, symbol) for page in data.WIKI.values()
               for _, name, symbol, _ in map(split_bullet, page[3].strip().split("\n")) if symbol}
     log = git(root, "log", "--no-merges", "--format=%x01%H%x02%s", "-U0", "-p", "--", SRC + "*.py", "requests/*.py")
     found = {}
@@ -85,8 +95,8 @@ def commit_questions(root):
             except (SyntaxError, ValueError):
                 continue
             name = path.split("requests/", 1)[-1]
-            answers.update(name + " " + n.name for n in ast.walk(tree)
-                           if isinstance(n, ast.FunctionDef) and (name, n.name) in mapped
+            answers.update(name + " " + full for full, n in functions(tree)
+                           if (name, full) in mapped
                            and any(a <= n.end_lineno and a + max(k, 1) - 1 >= n.lineno for a, k in spans))
         if 1 <= len(answers) <= 2:
             found[subject] = sorted(answers)
@@ -95,26 +105,36 @@ def commit_questions(root):
     return questions[:200]
 
 
-def ask(hook, root, prompt):
-    return subprocess.run([sys.executable, hook, prompt], cwd=root, stdout=subprocess.PIPE, encoding="utf-8").stdout
+def ask(hook, wiki_root, repo, prompt):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WAYMARK_") and k != "CLAUDE_PROJECT_DIR"}
+    env.update(WAYMARK_ROOT=wiki_root, WAYMARK_GIT_ROOT=repo)
+    return subprocess.run([sys.executable, hook, prompt], cwd=wiki_root, env=env, stdout=subprocess.PIPE,
+                          encoding="utf-8").stdout
 
 
 def shown(output):
+    """["file Symbol", ...] of the pointers an agent could follow."""
     out = []
     for line in output.split("\n"):
-        match = POINTER.search(line) if line.lstrip().startswith(("`", "where:", "trap:")) else None
-        if match:
-            out.append(match[1] + " " + (match[2] or match[1][:-3]).split(".")[-1])
+        match = POINTER.search(line) if line.lstrip().startswith(("`", "where:")) else None
+        if match and not UNUSABLE.search(line):
+            out.append(match[1] + " " + (match[2] or match[1][:-3]))
     return out
 
 
-def score(label, hook, root, questions, misses):
+def answers_match(got, answers):
+    """A question may name just the method, since the wiki maps only one of that name per file."""
+    name, _, symbol = got.partition(" ")
+    return got in answers or name + " " + symbol.split(".")[-1] in answers
+
+
+def score(label, hook, wiki_root, repo, questions, misses):
     right = first = fired = size = 0
     for prompt, answers in questions:
-        output = ask(hook, root, prompt)
+        output = ask(hook, wiki_root, repo, prompt)
         got = shown(output)
-        ok = any(g in answers for g in got)
-        right, first = right + ok, first + (bool(got) and got[0] in answers)
+        ok = any(answers_match(g, answers) for g in got)
+        right, first = right + ok, first + (bool(got) and answers_match(got[0], answers))
         fired, size = fired + bool(output), size + len(output)
         if misses and not ok:
             print("    miss: %s\n      want %s, got %s" % (prompt, answers, got))
@@ -130,13 +150,14 @@ def main():
     parser.add_argument("--misses", action="store_true")
     opts = parser.parse_args()
     warnings.simplefilter("ignore")   # old commits carry invalid escapes
-    root, hook, dev = os.path.abspath(opts.repo), os.path.abspath(opts.hook), opts.set == "dev"
-    commits = commit_questions(root)
-    write_wiki(root)
-    score("questions", hook, root, data.DEV if dev else data.TEST, opts.misses)
-    score("commit subjects", hook, root, commits, opts.misses)
+    repo, hook, dev = os.path.abspath(opts.repo), os.path.abspath(opts.hook), opts.set == "dev"
+    commits = commit_questions(repo)
     silent = data.NEG_DEV if dev else data.NEG_TEST
-    alarms = [p for p in silent if ask(hook, root, p)]
+    with tempfile.TemporaryDirectory() as wiki_root:
+        write_wiki(wiki_root)
+        score("questions", hook, wiki_root, repo, data.DEV if dev else data.TEST, opts.misses)
+        score("commit subjects", hook, wiki_root, repo, commits, opts.misses)
+        alarms = [p for p in silent if ask(hook, wiki_root, repo, p)]
     print("%-16s %d/%d false alarms %s" % ("everyday prompts", len(alarms), len(silent), alarms or ""))
 
 

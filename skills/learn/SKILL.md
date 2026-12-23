@@ -15,13 +15,13 @@ The plugin's Stop hook asks for this by itself after a long search. Use this ski
    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/prompt_hook.py" 'how long is the request timeout'
    ```
 
-2. Add or reword at most three bullets on the page of that topic in the wiki directory: ``- `path` `Symbol` — role``. Always name a symbol when there is one. Write the role as search words, not prose: what it does, then the words the user used, in their language. The first 90 characters are shown; the rest is still searched. Start with `Trap: ` only for a file that was opened and misled you in this session. When no page fits, `map.py template` prints a new one with its index line.
-3. Test each bullet, and use `--replace N` when the map is full or a bullet is outdated.
+2. Draft at most three bullets for the page of that topic in the wiki directory: ``- `path` `Symbol` — role``. Always name a symbol when there is one. Write the role as search words, not prose: what it does, then the words the user used, in their language. The first 90 characters are shown; the rest is still searched. Start with `Trap: ` only for a file that was opened and misled you in this session. When no page fits, `map.py template` prints a new one with its index line.
+3. Check each draft, with `--replace N` to reword bullet N or when the map is full. Only if it prints `OK`, write it to the page.
 
    ```bash
    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/map.py" check --page network.md -- '- `src/client.py` `Client.timeout` — request timeout seconds, main backend'
    ```
 
-4. Repeat step 1 until it gives the answer.
+4. Repeat step 1 once. If the answer is still missing, reword the role once and leave it at that: a request of one ordinary word never matches.
 
 Record nothing that matters only to this request. Do not commit or push unless the user asked for a commit. Finish with one line: what was added, or that nothing was worth adding.

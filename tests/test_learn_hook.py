@@ -18,15 +18,14 @@ class ClassifyCommand(unittest.TestCase):
     def test_kinds(self):
         cases = {
             "rg timeout src": "s", "git grep -n x": "s", "cd a && grep -rn x .": "s", "find . -name x": "s",
-            "sed -n 1,40p src/a.py": "r", "cat src/a.py | head": "r", "cat a.py; rg x": "s",
-            "cat > a.py <<'X'\nx\nX": None, "cat a.py >> b.py": None, "cat a.py 2>/dev/null": "r",
-            "head a.py > /dev/null": "r", "npm test | grep FAIL": None, "sed -i s/a/b/ a.py": None, "git status": None, "ls": None,
-            "python3 - <<'X'\ngrep x\nX": None, "": None,
+            "sed -n 1,40p src/a.py": "r", "cat src/a.py | head": "r", "cat a.py; rg x": "rs",
+            "cat > a.py <<'X'\nx\nX": "e", "cat a.py >> b.py": "e", "cat a.py 2>/dev/null": "r", "head a.py > /dev/null": "r",
+            "sed -i s/a/b/ a.py": "e", "echo x | tee a.py": "e", "npm test | grep FAIL": "", "git status": "", "ls": "",
+            "python3 - <<'X'\ngrep x\nX": "", "": "",
         }
-        for command, kind in cases.items():
+        for command, kinds in cases.items():
             with self.subTest(command=command):
-                found = learn_hook.classify_command(command)
-                self.assertEqual(found[0] if found else None, kind)
+                self.assertEqual("".join(kind for kind, _ in learn_hook.classify_command(command)), kinds)
 
 
 class LearnHook(unittest.TestCase):

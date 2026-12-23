@@ -31,7 +31,7 @@ TOOL_KINDS = {"Grep": SEARCH, "Glob": SEARCH, "Read": READ, "Edit": EDIT, "Multi
 SEARCH_COMMANDS = {"rg", "grep", "egrep", "fgrep", "find", "fd", "ag", "ack"}
 READ_COMMANDS = {"cat", "head", "tail", "sed", "less", "bat", "nl"}
 STATEMENTS = re.compile(r"&&|\|\||[;\n]")
-WRITES = re.compile(r"(?<![0-9&>])>{1,2}(?!\s*/dev/null|&)")
+REDIRECT = re.compile(r"(?<![0-9&>])>{1,2}\s*([^\s;|&<>]+)")
 MAX_COMMAND = 4000
 MAX_STATE_BYTES = 1000000
 STATE_AGE_S = 7 * 86400
@@ -63,12 +63,28 @@ def state_path(session_id, suffix):
     info = os.lstat(folder)   # a shared temp directory: refuse a link or another user's folder
     if os.path.islink(folder) or not os.path.isdir(folder) or (hasattr(os, "getuid") and info.st_uid != uid):
         return None
+    if hasattr(os, "getuid") and info.st_mode & 0o077:
+        os.chmod(folder, 0o700)
     return os.path.join(folder, name + suffix)
 
 
 def drop(path):
     try:
         os.remove(path)
+    except OSError:
+        pass
+
+
+def open_private(path, flags):
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600), "w", encoding="utf-8")
+
+
+def start_prompt(session_id):
+    """Forget the counts of an earlier prompt that never reached Stop, such as an interrupted one."""
+    try:
+        state = state_path(session_id, ".jsonl")
+        if state:
+            drop(state)
     except OSError:
         pass
 
@@ -86,25 +102,53 @@ def drop_stale(folder, now):
 # ---------------------------------------------------------------- PostToolUse
 
 
-def classify_command(command):
-    """(kind, words that may be paths) of a shell command that searches or prints files, or None.
+def _existing(words, cwd):
+    paths = (os.path.join(cwd, w.strip("'\"")) for w in words[:20])
+    return [p for p in paths if os.path.exists(p)]
 
-    Only the first command of a pipeline counts, so `npm test | grep FAIL` is not a search. Text
-    from a heredoc on is ignored, and `cat > file` is a write. Quoting is not parsed: a word is only
-    kept if it names a file."""
-    kind, words = None, []
+
+def _search_scope(program, args, cwd):
+    """The existing paths a search command names, else the directory it runs in. The first plain argument
+    of a grep-like command is the pattern, so it is never looked at."""
+    plain = [a for a in args if not a.startswith("-")]
+    if program == "find":
+        plain = args[:next((i for i, a in enumerate(args) if a.startswith(("-", "(", "!"))), len(args))]
+    elif not any(a in ("-e", "-f", "--files") or a.startswith(("--regexp", "--file=")) for a in args):
+        plain = plain[1:]
+    return _existing(plain, cwd) or [cwd]
+
+
+def classify_command(command, cwd="."):
+    """[(kind, paths)] for what a shell command searches, prints or edits.
+
+    Only the first command of a pipeline counts, so `npm test | grep FAIL` is not a search; `tee` counts
+    anywhere. Text from a heredoc on is ignored. Quoting is not parsed: only words that name an existing
+    path are kept, and never a search pattern."""
+    events = []
     for statement in STATEMENTS.split(command[:MAX_COMMAND].partition("<<")[0]):
-        parts = statement.partition("|")[0].split()
+        pipeline = [part.split() for part in statement.split("|")]
+        parts = pipeline[0]
         if not parts:
             continue
-        program = os.path.basename(parts[0])
-        if program in SEARCH_COMMANDS or parts[:2] == ["git", "grep"]:
-            kind = SEARCH
-        elif program in READ_COMMANDS and not WRITES.search(statement) and not (
-                program == "sed" and any(p.startswith(("-i", "--in-place")) for p in parts)):
-            kind = kind or READ
-            words += [p.strip("'\"") for p in parts[1:] if not p.startswith(("-", ">"))]
-    return (kind, words) if kind else None
+        program, args = os.path.basename(parts[0]), parts[1:]
+        if program == "cd" and args:
+            cwd = os.path.join(cwd, args[0].strip("'\""))
+            continue
+        written = [w for part in pipeline[1:] if part and part[0] == "tee" for w in part[1:] if not w.startswith("-")]
+        if program in READ_COMMANDS or program in ("echo", "printf"):
+            written += [w for w in REDIRECT.findall(statement) if w != "/dev/null"]
+        if program == "sed" and any(a.startswith(("-i", "--in-place")) for a in args):
+            written += [a for a in args if not a.startswith("-")]
+        if written:
+            events.append((EDIT, _existing(written, cwd)))
+        elif program in SEARCH_COMMANDS:
+            events.append((SEARCH, _search_scope(program, args, cwd)))
+        elif parts[:2] == ["git", "grep"]:
+            events.append((SEARCH, _search_scope("grep", args[1:], cwd)))
+        elif program in READ_COMMANDS:
+            events.append((READ, [p for p in _existing([a for a in args if not a.startswith(("-", ">"))], cwd)
+                                  if os.path.isfile(p)]))
+    return events
 
 
 def count(payload):
@@ -113,31 +157,29 @@ def count(payload):
         return
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     if tool == "Bash":
-        found = classify_command(given.get("command")) if isinstance(given.get("command"), str) else None
-        if not found:
-            return
-        kind, words = found
-        paths = [p for p in (os.path.join(cwd, w) for w in words[:20]) if os.path.isfile(p)]
+        events = classify_command(given["command"], cwd) if isinstance(given.get("command"), str) else []
     elif tool in TOOL_KINDS:
         kind = TOOL_KINDS[tool]
         path = given.get("path") if kind == SEARCH else given.get("file_path") or given.get("notebook_path")
-        paths = [os.path.join(cwd, path)] if isinstance(path, str) and path else []
+        found = os.path.join(cwd, path) if isinstance(path, str) and path else cwd if kind == SEARCH else None
+        events = [(kind, [found] if found else [])]
     else:
         return
-    state = state_path(payload.get("session_id"), ".jsonl")
+    state = state_path(payload.get("session_id"), ".jsonl") if events else None
     if state is None or (os.path.exists(state) and os.path.getsize(state) > MAX_STATE_BYTES):
         return
-    row = {"k": kind, "f": paths, "p": payload.get("prompt_id"), "a": bool(payload.get("agent_id"))}
-    with open(state, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row) + "\n")
+    # One write per call keeps lines whole when tools run in parallel.
+    with open_private(state, os.O_APPEND) as handle:
+        handle.write("".join(json.dumps({"k": kind, "f": paths, "p": payload.get("prompt_id"),
+                                         "a": bool(payload.get("agent_id"))}) + "\n" for kind, paths in events))
 
 
 # ---------------------------------------------------------------- Stop
 
 
 def load_events(state, prompt_id):
-    """This prompt's events. A turn the user interrupted leaves events of an older prompt behind;
-    subagent events are kept whatever prompt they name."""
+    """This prompt's events. `start_prompt` clears what an interrupted turn left behind; without it, events
+    of an older prompt are still told apart by ID, except a subagent's, whose ID may differ."""
     events = []
     try:
         with open(state, encoding="utf-8") as handle:
@@ -194,9 +236,20 @@ def tool_command(root, script):
     return "python3 " + shlex.quote(rel or path)
 
 
-def build_reason(effort, unmapped, mapped, root, wiki_rel):
+def root_option(wl, root):
+    """` --root DIR` when the tools, run by Claude, could find another wiki than `root` by themselves."""
+    import shlex
+    try:
+        plain = os.path.realpath(wl.find_root()) == os.path.realpath(root) and not os.environ.get("WAYMARK_ROOT")
+    except wl.ConfigError:
+        plain = False
+    return "" if plain else " --root " + shlex.quote(root)
+
+
+def build_reason(effort, unmapped, mapped, root, wiki_rel, root_opt):
     """The request to Claude. It is paid for in tokens each time, so it says each thing once."""
-    hint, check = tool_command(root, "prompt_hook.py"), tool_command(root, "map.py")
+    hint, tool = tool_command(root, "prompt_hook.py") + root_opt, tool_command(root, "map.py")
+    wiki = os.path.join(root, wiki_rel) if root_opt else wiki_rel
     lines = ["Repo wiki: finding the code took %d searches and reads. Save the pointer that would have skipped them."
              % effort]
     if unmapped:
@@ -206,11 +259,12 @@ def build_reason(effort, unmapped, mapped, root, wiki_rel):
     lines += [
         "1. `%s 'REQUEST IN THE WORDS OF THE USER'` prints what the next session will get. Stop if it already "
         "gives the answer." % hint,
-        "2. Add or reword at most 3 bullets in the `%s/` page of that topic: - `path` `Symbol` — role. Write the "
-        "role as search words, not prose: what it does, then the words the user used, in their language. Start "
-        "with `Trap: ` only for a file you opened here and that misled you. No page fits: `%s template`."
-        % (wiki_rel, check),
-        "3. Test each with `%s check --page PAGE.md -- 'BULLET'`, then repeat step 1 until it gives the answer." % check,
+        "2. Draft at most 3 bullets for the page of that topic in `%s/`: - `path` `Symbol` — role. The role is "
+        "search words, not prose: what it does, then the words the user used, in their language. Start with "
+        "`Trap: ` only for a file you opened here and that misled you. No page fits: `%s template`." % (wiki, tool),
+        "3. Run `%s%s check --page PAGE.md -- 'BULLET'` on each draft (`--replace N` to reword bullet N). Only if "
+        "it prints OK, write it to the page." % (tool, root_opt),
+        "4. Repeat step 1 once. If the answer is still missing, reword the role once and leave it at that.",
         "Skip it all if this was a one-off or you are unsure. Do not commit. Do not repeat your answer; end with "
         "one line: what you added, or that nothing was worth adding.",
     ]
@@ -275,16 +329,18 @@ def decide(payload):
                 pages.setdefault(posixpath.normpath(entry.path), os.path.basename(path))
     unmapped, mapped = [], []
     for rel in [f for f in files if f not in offered and "`" not in f and "\n" not in f][:40]:
+        if maplib.blob_at(git, commit, git.project_path(rel)) is None:
+            continue
         if rel in pages:
             mapped.append((rel, pages[rel]))
-        elif maplib.blob_at(git, commit, git.project_path(rel)) is not None:
+        else:
             unmapped.append(rel)
     unmapped, mapped = unmapped[:MAX_FILES], mapped[:MAX_FILES]
     if not unmapped and not mapped:
         return None
-    with open(memo_path, "w", encoding="utf-8") as handle:
+    with open_private(memo_path, os.O_TRUNC) as handle:
         json.dump({"asked": asked + 1, "offered": offered + unmapped + [p for p, _ in mapped]}, handle)
-    return build_reason(effort, unmapped, mapped, root, cfg["wiki_dir"].replace(os.sep, "/"))
+    return build_reason(effort, unmapped, mapped, root, cfg["wiki_dir"].replace(os.sep, "/"), root_option(wl, root))
 
 
 def main():

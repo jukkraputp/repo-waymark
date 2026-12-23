@@ -15,6 +15,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
+    import learn_hook
     import maplib
     import mapsearch
     import wikilib as wl
@@ -126,30 +127,35 @@ def _pointer_lines(root, cfg, prompt, role_chars):
 
     A pointer that no longer holds is corrected when the code moved to one clear place, and otherwise
     says so, with the page to fix: a dead pointer costs more than no pointer."""
-    bullets = mapsearch.search(mapsearch.load(root, cfg), prompt, MAX_POINTERS)
     code_root = wl.git_root_for(root)
-    git = []
+    git, resolved = [], {}
 
     def open_git():
         if not git:
             git.append(wl.Git(code_root))
         return git[0]
 
+    def usable(b):
+        try:
+            found = maplib.resolve_entry(open_git, b.entry, code_root, cfg["main_ref"], cfg["wiki_dir"])
+        except (wl.GitUnavailable, OSError):
+            found = "ok", b.entry.pointer
+        resolved[id(b)] = found
+        # A trap whose misleading file is no longer there cannot mislead.
+        return not b.entry.trap or found[0] in ("ok", "elsewhere")
+
     out, pages = [], set()
-    for b in bullets:
+    for b in mapsearch.search(mapsearch.load(root, cfg), prompt, MAX_POINTERS, usable):
         pages.add(b.page)
         entry = b.entry
-        try:
-            state, pointer = maplib.resolve_entry(open_git, entry, code_root, cfg["main_ref"], cfg["wiki_dir"])
-        except (wl.GitUnavailable, OSError):
-            state, pointer = "ok", entry.pointer
-        if entry.trap and state != "ok":
-            continue   # the misleading file is no longer there to mislead
+        state, pointer = resolved[id(b)]
         page = wl.wiki_path(root, b.page, cfg)
         symbol = " `%s`" % entry.symbol if entry.symbol else ""
         note = ""
         if state == "moved":
             note = " (was `%s`; fix %s)" % (entry.path, page)
+        elif state == "elsewhere":
+            pointer, note = entry.path, "" if entry.trap else " (defined in `%s`)" % pointer
         elif state == "symbol":
             symbol, note = "", " (no `%s` there now; fix %s)" % (entry.symbol, page)
         elif state == "gone":
@@ -193,6 +199,8 @@ def main():
                 payload = json.loads(data)
                 if _is_system_turn(payload):
                     return 0
+                if payload.get("session_id"):
+                    learn_hook.start_prompt(payload["session_id"])
                 raw = payload.get("prompt") or ""
                 payload_cwd = payload.get("cwd")
             else:
@@ -218,7 +226,9 @@ def main():
         if where_left:
             pointers, pointed = _pointer_lines(root, cfg, raw, _env_int("WHERE_ROLE_CHARS", 90))
             # A page that is only a map has nothing to offer beyond the bullets just searched.
-            hits[:] = [h for h in hits if h.entry.is_status or not maplib.is_only_map(root, cfg, h.entry.page)]
+            # An exact identifier, such as an issue key, is worth the page when no bullet of it is shown.
+            hits[:] = [h for h in hits if h.entry.is_status or (h.idents and h.entry.page not in pointed)
+                       or not maplib.is_only_map(root, cfg, h.entry.page)]
         shown = hits[:_env_int("MAX_HITS", 3)]
         entry_chars = _env_int("ENTRY_CHARS", 160)
         status_chars = _env_int("STATUS_CHARS", 220)

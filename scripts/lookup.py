@@ -37,18 +37,27 @@ _ACRONYM_END = re.compile(r"([A-Z])([A-Z][a-z])")
 _CASE_CHANGE = re.compile(r"([a-z0-9])([A-Z])")
 
 
+def bullet_keywords(entry):
+    if entry.trap:
+        return set()
+    symbol = (entry.symbol or "").replace(".", " ").replace("_", " ")
+    symbol = _CASE_CHANGE.sub(r"\1 \2", _ACRONYM_END.sub(r"\1 \2", symbol))
+    basename = os.path.splitext(os.path.basename(entry.path))[0]
+    return wl.keywords(entry.role) | wl.keywords(symbol) | wl.keywords(basename.replace("_", " "))
+
+
 def map_keywords(section):
-    words = set()
+    return sorted(set().union(*(bullet_keywords(entry) for entry in section.entries)))
+
+
+def matching_lines(section, prefixes):
+    """Line numbers of the bullets that hold any of the query's words."""
+    found = set()
     for entry in section.entries:
-        if entry.trap:
-            continue
-        words.update(wl.keywords(entry.role))
-        symbol = (entry.symbol or "").replace(".", " ").replace("_", " ")
-        symbol = _CASE_CHANGE.sub(r"\1 \2", _ACRONYM_END.sub(r"\1 \2", symbol))
-        words.update(wl.keywords(symbol))
-        basename = os.path.splitext(os.path.basename(entry.path))[0]
-        words.update(wl.keywords(basename.replace("_", " ")))
-    return sorted(words)
+        vocab = sorted(bullet_keywords(entry))
+        if any(has_prefix(vocab, form) for forms in prefixes.values() for form in forms):
+            found.add(entry.lineno)
+    return found
 
 
 def has_prefix(vocab, prefix):
@@ -233,6 +242,10 @@ def main(argv):
         for b in mapsearch.search(mapsearch.load(root, cfg), query, 8):
             picked.setdefault(b.page, set()).add(b.entry.lineno)
 
+    def chosen(page, section):
+        """The lines to print: what the hook's ranking picks, else any bullet with a query word, else all."""
+        return () if opts["blocks"] == "all" else picked.get(page) or matching_lines(section, hits.query_prefixes or {})
+
     map_slots = 3 if opts["blocks"] == "top" else len(top) + len(map_hits)
     if opts["json"]:
         res = {"query": {"keywords": sorted(kws), "identifiers": idents}, "hits": [], "body": {}, "deep": deep}
@@ -279,7 +292,7 @@ def main(argv):
         print("%d. %s — %s  (%s; matched: %s)" % (n, e.title, page_path, e.cat, match))
         section = page_map(e.page) if e.page and map_slots > 0 else None
         if section:
-            print_map(section, picked.get(e.page, ()))
+            print_map(section, chosen(e.page, section))
             map_slots -= 1 if opts["blocks"] == "top" else 0
         pg = status_page(e.page)
         if pg and pg.status_error:
@@ -296,7 +309,7 @@ def main(argv):
     for n, (name, title, matched, section, _) in enumerate(map_hits, len(top) + 1):
         print("%d. %s — %s  (map match; matched: %s)" % (n, title, wl.wiki_path(root, name, cfg), ", ".join(matched)))
         if map_slots > 0:
-            print_map(section, picked.get(name, ()))
+            print_map(section, chosen(name, section))
             map_slots -= 1
     if any(bodies.values()):
         printed = True

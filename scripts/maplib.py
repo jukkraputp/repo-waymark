@@ -38,11 +38,24 @@ _ROLE = re.compile(r"^ — (?P<role>\S.*)$")
 _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
 _SYMBOL_SPLIT = re.compile(r"\.|::|#")
 _CHECKED = re.compile(r"^Checked at `([0-9a-f]{7,40})`")
-# What may stand before a name where it is defined, in the common languages. Also valid as a POSIX ERE.
-_DEFINES = (r"(class|def|func|function|fn|fun|interface|enum|struct|type|trait|mixin|extension|module|const|let|var"
-            r"|val|final|static|void|public|private|protected|internal|async|local|override|abstract)[ \t]+"
-            r"([A-Za-z_][A-Za-z0-9_<>,.?*&]*[ \t]+){0,3}")
+MAX_MOVE_CANDIDATES = 60
 
+# Recognizing definitions line by line, for the common languages. `%s` is the escaped name.
+_MODIFIERS = (r"(?:(?:export|default|declare|pub(?:\([^)]*\))?|public|private|protected|internal|static|final|abstract|async"
+              r"|override|virtual|inline|extern|sealed|open|suspend|external|readonly|factory|late|unsafe|local|covariant)\s+)*")
+_KEYWORDS = (r"(?:class|def|func|function\*?|fn|fun|interface|enum|struct|type|trait|mixin|extension|module|namespace|object"
+             r"|record|typedef|const|let|var|val|get|set)")
+_NOT_TYPES = (r"(?!(?:return|new|await|throw|else|case|yield|in|not|and|or|if|while|for|do|del|raise|assert|print|delete"
+              r"|typeof|import|from|using|package|goto|defer|go|switch|match|with|echo|end|then)\b)")
+_TYPE = _NOT_TYPES + r"[A-Za-z_][\w.]*(?:<[^()=]*>)?[\[\]?*&]*"
+_DEFINITIONS = tuple(r"^\s*" + p for p in (
+    _MODIFIERS + _KEYWORDS + r"\s+(?P<owner>(?:\w+[.:]+)*)%s(?!\w)",                  # def x, class X, function M.x
+    r"func\s*\((?P<owner>[^)]*)\)\s*%s(?!\w)",                                      # func (c *Cart) X
+    _MODIFIERS + _TYPE + r"\s+(?:(?:get|set)\s+|(?P<owner>(?:\w+::)+))?%s\s*(?:<[^()]*>)?(?:\(|=>|\{)",   # int x(, T Cart::x(
+    _MODIFIERS + r"(?!(?:if|for|while|switch|catch|with|return)\b)%s\s*(?:<[^()]*>)?\([^;]*\)\s*(?::[^={;]+)?\{\s*$",   # x(a) {
+))
+_ASSIGNMENT = r"^(?:(?P<owner>(?:\w+[.:])+))?%s\s*(?::[^=]+)?=(?![=>])"                 # ROWS = {, M.x = function
+_CONTAINER = r"\b(?:class|struct|interface|trait|mixin|extension|impl|enum|object|module|namespace|record|type)\b.*(?<!\w)%s(?!\w)"
 
 class MapEntry(object):
     """One map bullet. `ref` is None for a pointer into `main_ref`."""
@@ -320,71 +333,157 @@ def has_symbol(text, symbol):
     return not name or bool(re.search(r"(?<!\w)%s(?!\w)" % re.escape(name), text))
 
 
-def definition(text, symbol):
-    """The lines that define the symbol: its first definition, else its first mention, down to the next
-    line that is not indented deeper. An indentation heuristic, good enough to ask "did it change?"."""
-    name = re.escape(symbol_name(symbol))
+def _indent(line):
+    return len(line) - len(line.lstrip())
+
+
+def _owned(lines, at, written, owner):
+    """Whether the definition on line `at` belongs to `owner`: written next to the name, or enclosing it."""
+    if re.search(r"(?<!\w)%s(?!\w)" % re.escape(owner), written or ""):
+        return True
+    depth = _indent(lines[at])
+    for line in reversed(lines[:at]):
+        if line.strip() and _indent(line) < depth:
+            if re.search(_CONTAINER % re.escape(owner), line):
+                return True
+            depth = _indent(line)
+            if depth == 0:
+                break
+    return False
+
+
+def find_definitions(text, symbol, path=None):
+    """Indexes of the lines that define the symbol. With an owner, as in `Cart.total`, only definitions of
+    that owner count; an owner that is just the file's own name is ignored. Calls, imports and other
+    mentions never count. Heuristic: an unusual declaration is missed, not guessed."""
+    parts = [p.strip() for p in _SYMBOL_SPLIT.split(symbol.partition("(")[0]) if p.strip()]
+    if not parts:
+        return []
+    name, owner = re.escape(parts[-1]), parts[-2] if len(parts) > 1 else None
+    if owner and path and owner == posixpath.splitext(posixpath.basename(path))[0]:
+        owner = None
     lines = text.replace("\r\n", "\n").split("\n")
-    start = next((i for rx in (r"^\s*" + _DEFINES + name + r"(?!\w)", r"(?<!\w)" + name + r"(?!\w)")
-                  for i, line in enumerate(lines) if re.search(rx, line)), None)
-    if start is None:
-        return None
-    depth = len(lines[start]) - len(lines[start].lstrip())
+    mentions = [i for i, line in enumerate(lines) if parts[-1] in line]
+    for patterns in (_DEFINITIONS, (_ASSIGNMENT,)):
+        found = []
+        for i in mentions:
+            match = next((m for m in (re.search(p % name, lines[i]) for p in patterns) if m), None)
+            if match and (owner is None or _owned(lines, i, match.groupdict().get("owner"), owner)):
+                found.append(i)
+        if found:
+            return found
+    return []
+
+
+def _span(lines, start):
+    """The definition's lines from its decorators down to the next line that is not indented deeper."""
+    depth = _indent(lines[start])
     end = start + 1
     while end < len(lines):
         body = lines[end].strip()
-        if body and len(lines[end]) - len(lines[end].lstrip()) <= depth and body[0] not in "})]{":
+        if body and _indent(lines[end]) <= depth and body[0] not in "})]{":
             break
         end += 1
+    while start > 0 and lines[start - 1].strip():
+        above = start - 1
+        while above > 0 and (_indent(lines[above]) > depth or lines[above].strip()[:1] in (")", "]")):
+            above -= 1   # inside a decorator written over several lines
+        if _indent(lines[above]) != depth or not lines[above].strip().startswith(("@", "#[")):
+            break
+        start = above
     return [line.rstrip() for line in lines[start:end] if line.strip()]
 
 
-def find_moved(git, entry, wiki_rel):
-    """The one tracked file that now defines the entry's symbol (or carries its file name), or None."""
-    name = symbol_name(entry.symbol) if entry.symbol else ""
+def definition(text, symbol, path=None):
+    """The symbol's definition as a list of lines, or None when there is none or, without an owner to tell
+    them apart, more than one."""
+    starts = find_definitions(text, symbol, path)
+    if not starts or (len(starts) > 1 and len(_SYMBOL_SPLIT.split(symbol.partition("(")[0])) < 2):
+        return None
+    lines = text.replace("\r\n", "\n").split("\n")
+    return [line for start in starts for line in _span(lines, start)]
+
+
+def _project_file(code_root, path):
+    """Absolute path of a regular file inside the project, following links, or None."""
+    real = os.path.realpath(os.path.join(code_root, path))
+    return real if real.startswith(os.path.realpath(code_root) + os.sep) and os.path.isfile(real) else None
+
+
+def _read_code(real):
+    return wl.read(real) if os.path.getsize(real) <= MAX_SYMBOL_FILE_BYTES else None
+
+
+def find_moved(git, entry, code_root, wiki_rel):
+    """The one file of the checkout, outside the wiki, that defines the entry's symbol (or, without a
+    symbol, carries its file name). None when there is none or no clear one."""
     base = posixpath.basename(entry.path)
-    if name:
-        rc, out = git.run("grep", "-lzE", "-e", "^[ \t]*" + _DEFINES + re.escape(name) + "($|[^A-Za-z0-9_])",
-                          "--", ".", ":(exclude)" + wiki_rel)
+    wiki = wiki_rel.replace(os.sep, "/").strip("/")
+    names = [p.strip() for p in _SYMBOL_SPLIT.split((entry.symbol or "").partition("(")[0]) if p.strip()][-2:]
+    if names:
+        args = ["grep", "-lzwF", "--all-match"] + [a for n in names for a in ("-e", n)] + ["--", ".", ":(exclude)" + wiki]
+        rc, out = git.run(*args)
+        if rc != 0 and len(names) > 1:   # the owner may be the file itself, as in `client.connect`
+            rc, out = git.run("grep", "-lzwF", "-e", names[-1], "--", ".", ":(exclude)" + wiki)
     else:
         rc, out = git.run("ls-files", "-z", "--", base, "*/" + base)
-    found = [p for p in out.split("\0") if p and p != entry.path] if rc == 0 else []
+    paths = [p for p in out.split("\0") if p and p != posixpath.normpath(entry.path) and not p.startswith(wiki + "/")]
+    if rc != 0 or len(paths) > MAX_MOVE_CANDIDATES:
+        return None
+    found = []
+    for path in paths:
+        real = _project_file(code_root, path)
+        if real and (not names or find_definitions(_read_code(real) or "", entry.symbol, path)):
+            found.append(path)
     same = [p for p in found if posixpath.basename(p) == base]
     found = same if len(same) == 1 else found
     return found[0] if len(found) == 1 else None
 
 
 def resolve_entry(git_factory, entry, code_root, main_ref, wiki_rel):
-    """(state, pointer) for showing a bullet now. The checkout is what the agent works in, so it is read
-    first, without Git; `git_factory` is only called when the bullet does not hold there.
+    """(state, pointer) for showing a bullet now. The checkout is what the agent works in, so a plain
+    pointer is read there first; `git_factory` is only called when the bullet does not plainly hold.
 
-    `ok` holds. `moved`: the symbol or file is now at the returned path. `symbol`: the file is there but
-    the symbol is gone. `gone`: neither was found."""
+    `ok` holds. `moved`: the symbol or file is now at the returned path. `elsewhere`: the file mentions the
+    symbol but the returned file defines it. `symbol`: the file is there, the symbol is not. `gone`: neither
+    was found."""
     path = posixpath.normpath(entry.path)
-    real = os.path.realpath(os.path.join(code_root, path))
-    inside = real.startswith(os.path.realpath(code_root) + os.sep)
-    if inside and os.path.isfile(real):
-        if not entry.symbol or os.path.getsize(real) > MAX_SYMBOL_FILE_BYTES or has_symbol(wl.read(real), entry.symbol):
+    real = _project_file(code_root, path)
+    if entry.ref is not None:
+        git = git_factory()
+        commit = git.commit(entry.ref) if git.ok else None
+        oid = blob_at(git, commit, git.project_path(path)) if commit else None
+        if oid:
+            if real and git.is_ancestor(commit, "HEAD"):
+                pass   # merged: the checkout has it, so judge it as a plain pointer
+            else:
+                text = blob_text(git, oid)
+                return ("ok" if text is None or has_symbol(text, entry.symbol) else "symbol"), "%s:%s" % (entry.ref, path)
+    if real:
+        text = _read_code(real) if entry.symbol else None
+        if text is None or find_definitions(text, entry.symbol, path):
             return "ok", path
-        moved = find_moved(git_factory(), entry, wiki_rel)
+        moved = find_moved(git_factory(), entry, code_root, wiki_rel)
+        if has_symbol(text, entry.symbol):
+            return ("elsewhere", moved) if moved else ("ok", path)
         return ("moved", moved) if moved else ("symbol", path)
     git = git_factory()
     if not git.ok:
         return "ok", entry.pointer   # nothing to check against
-    ref = entry.ref or main_ref
-    commit = git.commit(ref)
-    if inside and commit and blob_at(git, commit, git.project_path(path)):
-        return "ok", "%s:%s" % (ref, path)
-    moved = find_moved(git, entry, wiki_rel)
+    moved = find_moved(git, entry, code_root, wiki_rel)
     if moved:
         return "moved", moved
+    commit = git.commit(main_ref)
+    if commit and not path.startswith("../") and blob_at(git, commit, git.project_path(path)):
+        return "ok", "%s:%s" % (main_ref, path)
     return ("gone", entry.pointer) if commit or git.commit("HEAD") else ("ok", entry.pointer)
 
 
 def changed_since_written(section, git, main_ref, page_rel):
     """[(entry, short sha)] for bullets whose symbol reads differently at `main_ref` than when the bullet
     was last written. The baseline is the commit `git blame` gives for the bullet's line, or the map's
-    `Checked at` commit; matching either one is enough. Bullets without a symbol are not judged."""
+    `Checked at` commit; matching either one is enough. Bullets without a symbol, and symbols whose
+    definition is not clear, are not judged."""
     commit = git.commit(main_ref)
     rc, out = git.run("blame", "--line-porcelain", "--", page_rel)
     if commit is None or rc != 0:
@@ -404,8 +503,8 @@ def changed_since_written(section, git, main_ref, page_rel):
         olds = [oid for oid in olds if oid]
         if not olds or now in olds:
             continue
-        current = definition(blob_text(git, now) or "", entry.symbol)
-        before = [definition(blob_text(git, oid) or "", entry.symbol) for oid in olds]
+        current = definition(blob_text(git, now) or "", entry.symbol, entry.path)
+        before = [definition(blob_text(git, oid) or "", entry.symbol, entry.path) for oid in olds]
         if current is not None and any(before) and current not in before:
             result.append((entry, base[:9]))
     return result
@@ -427,6 +526,9 @@ def audit_section(section, git=None, main_ref=None):
         if entry.line_suffix:
             out.append(("W8", "pointer `%s` carries a line number (:%s); line numbers go stale, "
                               "name a symbol instead" % (entry.pointer, entry.line_suffix)))
+        if posixpath.normpath(entry.path).startswith("../") or posixpath.isabs(entry.path):
+            out.append(("W7", "pointer `%s` leaves the project" % entry.pointer))
+            continue
         if git is None:
             continue
         if entry.ref is not None:
