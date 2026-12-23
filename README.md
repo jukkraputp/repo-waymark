@@ -17,6 +17,21 @@ claude plugin install repo-waymark@repo-waymark --scope project
 
 Use project scope and enable the plugin only in repositories you trust. The hook runs at each prompt wherever the plugin is enabled and adds matching repository wiki text to Claude's model context. It stays quiet when the project has no wiki or the prompt has no qualifying matches. Start a new Claude Code session or run `/reload-plugins` in the current session. Manage the installed plugin from `/plugin`. [Claude Code plugin installation and scopes](https://code.claude.com/docs/en/discover-plugins)
 
+Updates are manual unless you turn on auto-update: run `/plugin`, open **Marketplaces**, select `repo-waymark` and enable it there. To set it for everyone who works in a repository, add `"autoUpdate": true` to the marketplace entry in its `.claude/settings.json`. Each person still installs the plugin once.
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "repo-waymark": {
+      "source": { "source": "github", "repo": "jukkraputp/repo-waymark" },
+      "autoUpdate": true
+    }
+  }
+}
+```
+
+Claude Code then checks in the background after a session starts. A new version loads in the next session, or after `/reload-plugins`. Auto-update runs new plugin code, hooks included, without asking. [How auto-update works](https://code.claude.com/docs/en/plugins/loading#when-auto-update-runs)
+
 To try a local copy for one session, clone the plugin and launch Claude Code from your project with the checkout path.
 
 ```sh
