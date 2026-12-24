@@ -43,7 +43,7 @@ def bullet_keywords(entry):
     symbol = (entry.symbol or "").replace(".", " ").replace("_", " ")
     symbol = _CASE_CHANGE.sub(r"\1 \2", _ACRONYM_END.sub(r"\1 \2", symbol))
     basename = os.path.splitext(os.path.basename(entry.path))[0]
-    return wl.keywords(entry.role) | wl.keywords(symbol) | wl.keywords(basename.replace("_", " "))
+    return wl.keywords(entry.words) | wl.keywords(symbol) | wl.keywords(basename.replace("_", " "))
 
 
 def map_keywords(section):
@@ -153,7 +153,7 @@ def print_map(section, linenos=(), indent="   "):
 
 def map_json(section):
     return [{"pointer": m.pointer, "path": m.path, "ref": m.ref, "symbol": m.symbol,
-             "role": m.role, "trap": m.trap} for m in section.entries]
+             "role": m.role, "asked": m.asked, "trap": m.trap} for m in section.entries]
 
 
 def branch_view(root, pg):

@@ -1,8 +1,8 @@
 """Rank single "Where to look" bullets against a prompt. Used by prompt_hook.py.
 
 A bullet is the unit of retrieval: a prompt gets the few pointers that answer it, not the first ones on
-a page that happens to match. A bullet is found through its own words (symbol, role, file name) and, at
-a lower weight, its page's title, summary and index keywords. Standard library only, Python 3.9+.
+a page that happens to match. A bullet is found through its own words (symbol, role, asked words, file
+name) and, at a lower weight, its page's title, summary and index keywords. Standard library only, Python 3.9+.
 """
 import math
 import os
@@ -147,16 +147,16 @@ class Bullet(object):
         self.weights = dict.fromkeys(page_terms, PAGE)
         own = {}
         for text, weight in ((posixpath.splitext(posixpath.basename(entry.path))[0], FILE),
-                             (entry.role, ROLE), (symbol, SYMBOL)):
+                             (entry.words, ROLE), (symbol, SYMBOL)):
             for term in terms(text):
                 own[term] = max(weight, own.get(term, 0))
         self.weights.update(own)
         self.own = frozenset(own)
         self.file = posixpath.basename(entry.path).lower()
-        self.names = exact_names(symbol, symbol=True) | exact_names(entry.role)
+        self.names = exact_names(symbol, symbol=True) | exact_names(entry.words)
         self.typed = _typed_names(symbol)
-        self.phrases, self.page_phrases = foreign(entry.role), page_phrases
-        self.text = (symbol + " " + entry.role).lower()
+        self.phrases, self.page_phrases = foreign(entry.words), page_phrases
+        self.text = (symbol + " " + entry.words).lower()
 
 
 def load(root, cfg):

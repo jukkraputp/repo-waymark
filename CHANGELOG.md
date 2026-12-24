@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0]
+
+- A map bullet may end with ` · Asked: ` and everyday wordings separated by `;`. The prompt hook and lookup search them like the role and never show them; a prompt they match costs the tokens of the pointer it now gets. In a benchmark of 129 changelog entries with every code name removed, the right pointer was shown for 49 instead of 39. Bullets without asked words behave as before, and older versions read asked words as part of the role.
+- The learning hook and `/repo-waymark:learn` write asked words with each new bullet, and the skill can add them to an existing wiki.
+- `W9` looks behind edits that change only a bullet's asked words or its place on the page, so adding asked words to a wiki does not hide pointers to changed code.
+- Audit `W10` and `map.py check` report asked words that are written almost right, such as `· asked:`, and `S18` a bullet with asked words and no role.
+- `lookup.py --json` lists them as `asked`.
+- Added `benchmarks/changelog.py`, which asks for code in the words of changelog entries.
+
 ## [0.2.0]
 
 The goal of this release is that an agent gets the right pointer for the fewest tokens. Output and roles are written for agents, not for reading.
