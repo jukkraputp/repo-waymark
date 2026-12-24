@@ -93,7 +93,7 @@ For each status topic, place a top-level Markdown file in the wiki directory and
 2026-01-01: Created the example page.
 ```
 
-A topic page may also end with a "Where to look" map of pointers into the code, which the hook and lookup search bullet by bullet. [Map format](skills/workflow/reference/format.md#where-to-look-map-optional)
+A topic page may also end with a "Where to look" map of pointers into the code, which the hook and lookup search bullet by bullet. End a bullet with ` · Asked: ` and a few everyday wordings to have it found by people who do not know the code's own words; they are searched and never shown. To add them to an existing wiki, run `/repo-waymark:learn add everyday wording to every bullet`. [Map format](skills/workflow/reference/format.md#where-to-look-map-optional)
 
 ## In Claude Code
 
@@ -294,11 +294,28 @@ Whether the hook shows the right pointer can be measured without a model, so `be
 - The time was taken separately, not by the script: 24 questions, four rounds, on one Linux machine, of which starting Python is 14 ms.
 - This measures what the hook prints. How many tokens a whole session saves needs a new run of the navigation benchmark above.
 
+### Everyday wording (0.3.0)
+
+`benchmarks/changelog.py` asks for code in other people's words. It uses the public pallets/click repository and a wiki of 11 map pages (110 bullets). The questions are entries that Click's maintainers added to their changelog, and the answers are the mapped functions the same change touched. "Loose wording" removes every code name from the entry.
+
+| | 0.2.0 | 0.3.0 with asked words |
+|---|---|---|
+| Loose wording: right pointer shown | 39 of 129 | 49 of 129 |
+| Loose wording: only other pointers shown | 42 of 129 | 44 of 129 |
+| Entries as written: right pointer shown | 82 of 134 | 85 of 134 |
+| Everyday prompts that printed something | 1 of 64 | 1 of 64 |
+| Mean tokens, loose wording (characters / 4) | 48 | 55 |
+
+- The wiki and its asked words were written from Click's source code before any entry was looked at, and not changed afterwards.
+- The ranking is the same in both columns. The gain comes from the asked words, so a wiki without them behaves as before.
+- The answer key is strict: a pointer to a neighbouring function that also explains the entry counts as wrong.
+- Tried and left out: a table of general synonyms, and a higher bar for weak matches. The synonyms added wrong pointers and almost no right ones; the bar removed about as many right pointers as wrong ones.
+
 ## Limits
 
 - The wiki uses top-level Markdown topic files and category indexes named `index-*.md`. Plain indexed pages are searchable. Pages with the status marker opt in to status validation and synchronization.
 - Git checks use locally available objects, refs, and tags. The audit can validate cited commits and their ancestry. The underlying test runs, reviews, and deployments still need their own evidence.
-- Search is by words, not meaning: a prompt that shares no word with a bullet finds nothing. Put the words people use into the role.
+- Search is by words, not meaning: a prompt that shares no word with a bullet finds nothing. Put the words people use after ` · Asked: `. A weak match is not marked as one: in the changelog benchmark, about a third of the entries got only pointers to other functions.
 - Hook previews use keyword and exact-identifier matching. The CLI accepts single-keyword matches and provides optional body search for broader recall.
 
 ## License

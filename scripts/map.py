@@ -53,7 +53,7 @@ One-line About of this topic.
 %s
 %s
 
-- `path/to/entry_point` `Symbol.name` — what to read it for
+- `path/to/entry_point` `Symbol.name` — what to read it for · Asked: what people call it; what they see when it breaks
 - Trap: `path/to/old_file` — why not; use `path/to/new_file`
 
 Index line to add to an index-*.md file (not part of the page):

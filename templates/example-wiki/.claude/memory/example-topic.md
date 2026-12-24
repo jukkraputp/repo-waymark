@@ -24,4 +24,4 @@
 <!-- wiki-map v1 -->
 ## Where to look
 
-- `src/example.py` `example` — the sample entry point; replace this with files in your project
+- `src/example.py` `example` — the sample entry point; replace this with files in your project · Asked: where does it start; what runs first

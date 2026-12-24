@@ -106,6 +106,16 @@ class ParseMap(unittest.TestCase):
         self.assertTrue(e[1].trap)
         self.assertEqual(e[2].ref, "feat")
 
+    def test_asked_words_end_the_role(self):
+        head = "# T\n\n<!-- wiki-map v1 -->\n## Where to look\n\n- `a.py` `A` — "
+        for text, role, asked in (("entry · Asked: what runs first; white screen", "entry", ["what runs first", "white screen"]),
+                                  ("entry · Asked:", "entry", []), ("entry · Asked: ; ", "entry", []),
+                                  ("sent when Asked: twice", "sent when Asked: twice", []), ("entry", "entry", [])):
+            with self.subTest(text=text):
+                section = maplib.parse_map(head + text + "\n")
+                self.assertTrue(section.usable, section.issues)
+                self.assertEqual((section.entries[0].role, section.entries[0].asked), (role, asked))
+
     def test_crlf(self):
         s = maplib.parse_map(("# T\n\n" + MAP).replace("\n", "\r\n"))
         self.assertTrue(s.usable, s.issues)
@@ -293,6 +303,15 @@ class LookupMap(unittest.TestCase):
         self.assertEqual(hit["map"][0]["pointer"], "lib/p0.py")
         self.assertTrue(hit["map"][1]["trap"])
 
+    def test_asked_words_are_searched_and_only_in_json(self):
+        import json
+        page = Path(self.root) / WIKI_DIR / "topic0.md"
+        page.write_text(page.read_text(encoding="utf-8").replace("entry point", "entry point · Asked: okapi stripes"), encoding="utf-8")
+        run = lambda *args: run_tool("lookup.py", *args, "okapi", cwd=self.root, WAYMARK_ROOT=self.root).stdout
+        self.assertIn("`lib/p0.py` `App.start` — entry point\n", run())
+        self.assertNotIn("Asked", run())
+        self.assertEqual(json.loads(run("--json"))["hits"][0]["map"][0]["asked"], ["okapi stripes"])
+
     def test_invalid_map_not_shown(self):
         page = Path(self.root) / WIKI_DIR / "topic0.md"
         page.write_text("# T\n\n<!-- wiki-map v1 -->\n- bad\n")
@@ -339,6 +358,11 @@ class HookMap(unittest.TestCase):
         self.assertEqual(self.lines(self.hook()), ["`lib/c.py` `A.run` — zebrafish quagga",
                                                    "trap: `lib/old.py` — zebrafish quagga, unused; see `lib/c.py`"])
         self.assertEqual(self.hook().split("\n")[:2], ["<wiki-index-matches>", "Where to look:"])
+
+    def test_asked_words_find_a_pointer_and_are_not_shown(self):
+        self.wiki("`lib/a.py` `A.run` — entry · Asked: zebrafish quagga", "`lib/b.py` — unrelated")
+        self.assertEqual(self.lines(self.hook()), ["`lib/a.py` `A.run` — entry"])
+        self.assertNotIn("Asked", self.hook())
 
     def test_no_bullet_match_shows_no_pointer(self):
         self.wiki("`lib/a.py` — unrelated words", about="zebrafish quagga")
@@ -426,6 +450,7 @@ class BulletSearch(unittest.TestCase):
                    "`shop/pay.py` `charge` — card payment; จ่ายเงินไม่ผ่าน", "`shop/cart.py` `Cart` — totals and HTTP_PROXY"]
         text = "# Code\n\n<!-- wiki-map v1 -->\n## Where to look\n\n" + "".join("- %s\n" % b for b in bullets)
         make_wiki(d.name, {"code.md": text}, "- [Code](code.md) — everything\n")
+        self.root = d.name
         self.bullets = mapsearch.load(d.name, wl.config_for(d.name))
 
     def found(self, prompt):
@@ -437,6 +462,17 @@ class BulletSearch(unittest.TestCase):
                                ("ตอนนี้ลูกค้าบอกว่าจ่ายเงินไม่ผ่านครับ", "charge"), ("is HTTP_PROXY read", "Cart")):
             with self.subTest(prompt=prompt):
                 self.assertEqual(self.found(prompt)[:1], [symbol])
+
+    def test_asked_words_are_searched(self):
+        page = Path(self.root) / WIKI_DIR / "code.md"
+        page.write_text(page.read_text(encoding="utf-8").replace(
+            "retry policy, timeout", "retry policy, timeout · Asked: how long before it gives up; โหลดนานแล้วค้าง"), encoding="utf-8")
+        self.assertEqual(self.found("it takes too long and then gives up"), [])
+        self.bullets = mapsearch.load(self.root, wl.config_for(self.root))
+        for prompt in ("it takes too long and then gives up", "ช่วยดูหน่อย โหลดนานแล้วค้าง"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.found(prompt), ["Client.fetch"])
+        self.assertEqual(self.found("give me the list"), [])   # one asked word is no evidence either
 
     def test_one_ordinary_word_is_not_enough(self):
         for prompt in ("close the issue", "policy", "card", "", "everything code", "สวัสดีครับ"):

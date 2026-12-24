@@ -420,12 +420,13 @@ def build_reason(effort, unmapped, mapped, root, wiki_rel, root_opt):
     lines += [
         "1. `%s 'REQUEST IN THE WORDS OF THE USER'` prints what the next session will get. Stop if it already "
         "gives the answer." % hint,
-        "2. Draft at most 3 bullets for the page of that topic in `%s/`: - `path` `Symbol` — role. The role is "
-        "search words, not prose: what it does, then the words the user used, in their language. Start with "
+        "2. Draft at most 3 bullets for the page of that topic in `%s/`: - `path` `Symbol` — role · Asked: "
+        "words; words. The role says what it does, in search words, not prose. After `Asked:` put the user's words, in "
+        "their language, and one or two other everyday ways to ask, without names from the code. Start with "
         "`Trap: ` only for a file you opened here and that misled you. No page fits: `%s template`." % (wiki, tool),
         "3. Run `%s%s check --page PAGE.md -- 'BULLET'` on each draft (`--replace N` to reword bullet N; without "
         "`--page` for a new page). Only if it prints OK, write it to the page." % (tool, root_opt),
-        "4. Repeat step 1 once. If the answer is still missing, reword the role once and leave it at that.",
+        "4. Repeat step 1 once. If the answer is still missing, reword the bullet once and leave it at that.",
         "Skip it all if this was a one-off or you are unsure. Do not commit. Do not repeat your answer; end with "
         "one line: what you added, or that nothing was worth adding.",
     ]

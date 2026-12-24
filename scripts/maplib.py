@@ -6,7 +6,7 @@ A map is a list of pointers into the code, written by a person or by Claude afte
     <!-- wiki-map v1 -->
     ## Where to look
 
-    - `lib/app.dart` `App.start` — entry point
+    - `lib/app.dart` `App.start` — entry point · Asked: what runs first; white screen at launch
     - Trap: `lib/old_client.dart` — the legacy client; use `lib/client.dart`
     - `feature/x:lib/new.dart` — unmerged change, on its branch only
 
@@ -36,6 +36,7 @@ _LIST_ITEM = re.compile(r"^ {0,3}(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)")
 # The pointer (closed, or an unclosed prefix to the end of the line) and the symbol of a list item.
 _POINTER_SPAN = re.compile(r"^(?P<lead> {0,3}(?:[*+-]|\d{1,9}[.)])[ \t]+(?:Trap: )?)(?:`[^`]*`|`.*)(?: `[^`]*`)?")
 _ROLE = re.compile(r"^ — (?P<role>\S.*)$")
+_ASKED = re.compile(r"(?:^|\s+)·\s+Asked:(?:\s+|$)")
 _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
 _SYMBOL_SPLIT = re.compile(r"\.|::|#")
 _CHECKED = re.compile(r"^Checked at `([0-9a-f]{7,40})`")
@@ -45,12 +46,20 @@ MAX_MOVE_SEARCHES = 4   # per prompt
 
 
 class MapEntry(object):
-    """One map bullet. `ref` is None for a pointer into `main_ref`."""
-    __slots__ = ("pointer", "ref", "path", "symbol", "role", "trap", "lineno", "line_suffix")
+    """One map bullet. `ref` is None for a pointer into `main_ref`. `asked` holds the everyday wordings after
+    ` · Asked: `, which are searched and never shown."""
+    __slots__ = ("pointer", "ref", "path", "symbol", "role", "asked", "trap", "lineno", "line_suffix")
 
     def __init__(self, pointer, ref, path, symbol, role, trap, lineno, line_suffix):
         self.pointer, self.ref, self.path, self.symbol = pointer, ref, path, symbol
-        self.role, self.trap, self.lineno, self.line_suffix = role, trap, lineno, line_suffix
+        self.role, *asked = _ASKED.split(role, maxsplit=1)
+        self.asked = [p.strip() for p in "".join(asked).split(";") if p.strip()]
+        self.trap, self.lineno, self.line_suffix = trap, lineno, line_suffix
+
+    @property
+    def words(self):
+        """Everything a search may match: the role and the asked wordings."""
+        return "; ".join([self.role] + self.asked)
 
 
 class MapSection(object):
