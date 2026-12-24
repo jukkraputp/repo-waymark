@@ -37,11 +37,14 @@ _LIST_ITEM = re.compile(r"^ {0,3}(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)")
 _POINTER_SPAN = re.compile(r"^(?P<lead> {0,3}(?:[*+-]|\d{1,9}[.)])[ \t]+(?:Trap: )?)(?:`[^`]*`|`.*)(?: `[^`]*`)?")
 _ROLE = re.compile(r"^ — (?P<role>\S.*)$")
 _ASKED = re.compile(r"(?:^|\s+)·\s+Asked:(?:\s+|$)")
+# Meant as the label above and not read as one: other case, spacing or dash, a second label, or no role before it.
+_ASKED_TYPO = re.compile(r"(?:^|[·•|;–—]|\s-)\s*asked\s*:", re.I)
 _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
 _SYMBOL_SPLIT = re.compile(r"\.|::|#")
 _CHECKED = re.compile(r"^Checked at `([0-9a-f]{7,40})`")
 MAX_MOVE_CANDIDATES = 60
 MAX_MOVE_BYTES = 1500000   # and only when they can be read in about a second
+MAX_REWORDINGS = 20   # how many edits of a bullet's asked words W9 looks behind
 MAX_MOVE_SEARCHES = 4   # per prompt
 
 
@@ -60,6 +63,11 @@ class MapEntry(object):
     def words(self):
         """Everything a search may match: the role and the asked wordings."""
         return "; ".join([self.role] + self.asked)
+
+    @property
+    def claim(self):
+        """What the bullet says about the code: all of it but the asked wordings."""
+        return self.pointer, self.symbol, self.role, self.trap
 
 
 class MapSection(object):
@@ -183,8 +191,12 @@ def parse_map(text):
             section.issues.append("line %d: pointer `%s` has no path" % (j + 1, head.group("pointer")))
             continue
         ref, path, suffix = split
-        section.entries.append(MapEntry(head.group("pointer"), ref, path, head.group("symbol"),
-                                        role.group("role").strip(), bool(head.group("trap")), j + 1, suffix))
+        entry = MapEntry(head.group("pointer"), ref, path, head.group("symbol"),
+                         role.group("role").strip(), bool(head.group("trap")), j + 1, suffix)
+        if not entry.role:
+            section.issues.append("line %d: a bullet needs a role before ` · Asked: `" % (j + 1))
+            continue
+        section.entries.append(entry)
     if count == 0:
         section.issues.append("the map has no bullets (use 1 to %d)" % MAX_ENTRIES)
     elif count > MAX_ENTRIES:
@@ -486,16 +498,60 @@ class Resolver(object):
         return ("ok" if text is None or holds(path, text, entry.symbol, strict=False) else "symbol"), "%s:%s" % (entry.ref, path)
 
 
+def _blame(git, page, rev=None):
+    """{line number: (commit, the revision before it, the page's path there)}; the last two are None for the
+    commit that added the page, and an uncommitted line has a commit of zeros."""
+    rc, out = git.run("-c", "core.quotePath=false", "blame", "--line-porcelain", *([rev] if rev else []), "--", page)
+    lines, sha, lineno, before = {}, None, 0, (None, None)
+    for line in out.split("\n") if rc == 0 else ():
+        head = re.match(r"([0-9a-f]{40,64}) \d+ (\d+)(?: \d+)?$", line)
+        if head:
+            sha, lineno, before = head[1], int(head[2]), (None, None)
+        elif line.startswith("previous "):
+            before = tuple(line.split(" ", 2)[1:])
+        elif line.startswith("\t"):
+            lines[lineno] = (sha,) + before
+    return lines
+
+
+def _written(section, git, page_rel):
+    """{line number: commit} that last wrote each bullet. Commits that left its claim as it was, by editing
+    only its asked words or its place on the page, are looked behind."""
+    blames, claims = {None: _blame(git, page_rel)}, {}
+    prefix = git.project_path(".")
+    result = {}
+    for entry in section.entries:
+        found = blames[None].get(entry.lineno)
+        for _ in range(MAX_REWORDINGS):
+            if not found or not found[1]:
+                break
+            before = found[1:]
+            if before not in claims:
+                old = parse_map(git.show("%s:%s" % before) or "")
+                claims[before] = {e.claim: e.lineno for e in old.entries} if old else {}
+            lineno = claims[before].get(entry.claim)
+            if lineno is None:
+                break
+            if before not in blames:
+                blames[before] = _blame(git, posixpath.relpath(before[1], prefix), before[0])
+            earlier = blames[before].get(lineno)
+            if not earlier:
+                break
+            found = earlier
+        if found:
+            result[entry.lineno] = found[0]
+    return result
+
+
 def changed_since_written(section, git, main_ref, page_rel):
     """[(entry, short sha)] for bullets whose symbol reads differently at `main_ref` than when the bullet
-    was last written. The baseline is the commit `git blame` gives for the bullet's line, or the map's
+    was last written. The baseline is the commit that last wrote the bullet, asked words aside, or the map's
     `Checked at` commit; matching either one is enough. Bullets without a symbol, and symbols whose
     definition is not clear, are not judged."""
     commit = git.commit(main_ref)
-    rc, out = git.run("blame", "--line-porcelain", "--", page_rel)
-    if commit is None or rc != 0:
+    if commit is None:
         return []
-    written = {int(m[2]): m[1] for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$", out, re.M)}
+    written = _written(section, git, page_rel)
     result = []
     for entry in section.entries:
         base = written.get(entry.lineno, "0" * 40)
@@ -518,9 +574,10 @@ def changed_since_written(section, git, main_ref, page_rel):
 
 
 def audit_section(section, git=None, main_ref=None):
-    """[(code, message)] for one parsed map: S18 format errors, W7 missing files, W8 stale symbols.
+    """[(code, message)] for one parsed map: S18 format errors, W7 missing files, W8 stale symbols, W10
+    asked words that are not read as such.
 
-    Without `git` only S18 and the line-suffix part of W8 run. W7 and W8 symbol checks resolve a
+    Without `git` only S18, W10 and the line-suffix part of W8 run. W7 and W8 symbol checks resolve a
     plain pointer against `main_ref` and a `ref:path` pointer against its own ref."""
     out = [("S18", issue) for issue in section.issues]
     main_commit = None
@@ -530,6 +587,9 @@ def audit_section(section, git=None, main_ref=None):
             out.append(("W7", "main_ref `%s` does not resolve; pointers without their own ref "
                               "were not verified" % main_ref))
     for entry in section.entries:
+        if any(_ASKED_TYPO.search(text) for text in [entry.role] + entry.asked):
+            out.append(("W10", "bullet `%s`: write the everyday words once, after ` · Asked: ` with these spaces and "
+                               "this capital, or they are shown as part of the role" % entry.pointer))
         if entry.line_suffix:
             out.append(("W8", "pointer `%s` carries a line number (:%s); line numbers go stale, "
                               "name a symbol instead" % (entry.pointer, entry.line_suffix)))

@@ -24,6 +24,6 @@ The plugin's Stop hook asks for this by itself after a long search. Use this ski
 
 4. Repeat step 1 once. If the answer is still missing, reword the bullet once and leave it at that: a request of one ordinary word never matches.
 
-Asked to add everyday wording to a whole map or wiki, first run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/audit.py"` and settle its `W7`, `W8` and `W9` findings, because editing a bullet clears its `W9`. Then add ` · Asked: ` to each bullet, from what its code does and what a user of the product would notice.
+Asked to add everyday wording to a whole map or wiki, add ` · Asked: ` to each bullet, from what its code does and what a user of the product would notice, and leave the roles as they are: rewording one clears its `W9`. Then run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/audit.py"` and settle its map findings.
 
 Record nothing that matters only to this request. Do not commit or push unless the user asked for a commit. Finish with one line: what was added, or that nothing was worth adding.

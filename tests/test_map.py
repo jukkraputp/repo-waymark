@@ -116,6 +116,18 @@ class ParseMap(unittest.TestCase):
                 self.assertTrue(section.usable, section.issues)
                 self.assertEqual((section.entries[0].role, section.entries[0].asked), (role, asked))
 
+    def test_asked_words_written_almost_right_are_reported(self):
+        head = "# T\n\n<!-- wiki-map v1 -->\n## Where to look\n\n- `a.py` `A` — "
+        found = lambda text: [code for code, _ in maplib.audit_section(maplib.parse_map(head + text + "\n"))]
+        for text in ("entry · asked: x", "entry ·Asked: x", "entry - Asked: x", "entry; asked: x", "entry · Asked : x",
+                     "entry · Asked: x · Asked: y", "Asked: x"):
+            with self.subTest(text=text):
+                self.assertEqual(found(text), ["W10"])
+        for text in ("entry · Asked: x; when he asked: why", "sent when Asked: twice", "the user-asked: header", "questions asked"):
+            with self.subTest(text=text):
+                self.assertEqual(found(text), [])
+        self.assertEqual(found("· Asked: x"), ["S18"])
+
     def test_crlf(self):
         s = maplib.parse_map(("# T\n\n" + MAP).replace("\n", "\r\n"))
         self.assertTrue(s.usable, s.issues)
@@ -524,6 +536,40 @@ class ChangedSinceWritten(unittest.TestCase):
         self.commit("behaviour")
         self.assertEqual(len(self.warnings()), 1, self.warnings())
         self.assertIn("`A.run` in `a.py`", self.warnings()[0])
+
+    def test_editing_only_the_asked_words_or_the_place_does_not_clear_it(self):
+        self.code("return 2")
+        self.commit("behaviour")
+        self.page("", role="does it · Asked: white screen")
+        self.assertEqual(len(self.warnings()), 1, "uncommitted")
+        self.commit("asked")
+        self.page("- `b.py` — new", role="does it · Asked: white screen; blank page")
+        (Path(self.root) / "b.py").write_text("x = 1\n", encoding="utf-8")
+        self.commit("asked again, one line lower")
+        self.assertEqual(len(self.warnings()), 1)
+        git(self.root, "mv", str(WIKI_DIR / "t.md"), str(WIKI_DIR / "u.md"))
+        index = next((Path(self.root) / WIKI_DIR).glob("index-*.md"))
+        index.write_text(index.read_text(encoding="utf-8").replace("t.md", "u.md"), encoding="utf-8")
+        self.commit("rename the page")
+        page = Path(self.root) / WIKI_DIR / "u.md"
+        page.write_text(page.read_text(encoding="utf-8").replace("blank page", "nothing shows"), encoding="utf-8")
+        self.commit("asked on the renamed page")
+        self.assertEqual(len(self.warnings()), 1)
+        page.write_text(page.read_text(encoding="utf-8").replace("does it", "does it again"), encoding="utf-8")
+        self.commit("role")
+        self.assertEqual(self.warnings(), [])
+
+    def test_a_project_below_the_repository_root(self):
+        top = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, top)
+        init_git(top)
+        self.root = os.path.join(top, "app")
+        os.mkdir(self.root)
+        for body, role in (("return 1", "does it"), ("return 2", "does it"), ("return 2", "does it · Asked: white screen")):
+            self.code(body)
+            self.page("", role=role)
+            self.commit(role)
+        self.assertEqual(len(self.warnings()), 1)
 
     def test_rewording_or_checked_line_clears_it(self):
         self.code("return 2")
